@@ -686,3 +686,32 @@ func TestFleetHistoryAfterDone(t *testing.T) {
 		t.Fatalf("历史摘要不对: %+v", items[0])
 	}
 }
+
+// TestFleetCanaryTimeoutNotSuspect canary 单台 timed_out 是运维延迟而不是
+// 包坏证据：熔断暂停但不隔离版本（11-25 E2E 实测：手动重启超过收口预算
+// 把好版本打成可疑）。failed 回执（冒烟/下载失败）才是包坏证据。
+func TestFleetCanaryTimeoutNotSuspect(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 120*time.Millisecond, 0, true)
+	for _, id := range []string{"a1", "a2", "a3"} {
+		h.seedAgent(t, id, "1.0.0")
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+	// 不给任何回执：canary 单台在 120ms 波预算内必然 timed_out
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s := h.svc.Snapshot(); s != nil && s.State == "paused" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	snap := h.svc.Snapshot()
+	if snap.State != "paused" {
+		t.Fatalf("canary 超时应熔断暂停，实际 %s", snap.State)
+	}
+	if v, _ := h.svc.SuspectInfo(); v != "" {
+		t.Fatalf("canary timed_out 不应隔离版本，实际 suspect=%q", v)
+	}
+	_, _ = h.svc.Abort()
+}

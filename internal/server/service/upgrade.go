@@ -628,10 +628,17 @@ func (s *UpgradeService) runWave(b *fleetBatch, picked []string) bool {
 		state := s.batch.state
 		s.mu.Unlock()
 		if state == fleetPaused {
-			// 记录可疑版本：同版本重发需显式 force（失败版本隔离）
-			s.setSuspect(b.target, fmt.Sprintf("第 %d 波失败率 %d/%d", wave.index, failures, len(picked)), b.id)
+			// 可疑版本只在"包本身失败"证据充分时记录：任一 failed 回执
+			// （冒烟/下载/校验失败都属包问题）或波规模≥2 且失败过半。
+			// canary 单台的 timed_out 是运维延迟（重启慢/网络慢），不据此
+			// 隔离版本——否则一次慢重启就把好版本打成可疑（11-25 E2E 实测
+			// 触发：手动重启耗时超过收口预算，波超时但版本健康）。
+			failedOnly := s.countStatus(b, wave, hostFailed)
+			if failedOnly > 0 || (len(picked) >= 2 && failures*fleetPauseFailRatio >= len(picked)) {
+				s.setSuspect(b.target, fmt.Sprintf("第 %d 波失败率 %d/%d（failed %d）", wave.index, failures, len(picked), failedOnly), b.id)
+			}
 			s.log.Warn("upgrade_fleet_paused", "batch", b.id, "wave", wave.index,
-				"failures", failures, "wave_size", len(picked),
+				"failures", failures, "failed", failedOnly, "wave_size", len(picked),
 				"hint", "失败率过半，已冻结后续波次；排查后 resume 或 abort")
 			s.persistBatch(b)
 			s.emitEvent(fleetPaused, fmt.Sprintf("批量升级已暂停：v%s 第 %d 波失败率 %d/%d（批次 %s），请到控制台排查后恢复或中止",
