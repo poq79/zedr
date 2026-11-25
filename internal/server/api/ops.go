@@ -89,6 +89,28 @@ func (h *adminHandler) metrics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 探针升级面：当前/最近一批状态 + 进程累计计数 + 可疑版本。
+	// "没升级"与"升级挂了"在监控侧必须可分——批次 active=0 且
+	// finished{state=paused} 增长，就是需要人看控制台的信号。
+	um := h.deps.Services.Upgrade.Metrics()
+	active := 0
+	if um.Active {
+		active = 1
+	}
+	gauge("zedr_upgrade_batch_active", "是否存在活跃升级批次（running/paused=1）", active)
+	gauge("zedr_upgrade_batches_started_total", "进程生命周期内发起的升级批次数", um.BatchesStarted)
+	for st, n := range um.BatchesByState {
+		fmt.Fprintf(&b, "zedr_upgrade_batches_finished_total{state=%q} %d\n", st, n)
+	}
+	for st, n := range um.LastSummary {
+		fmt.Fprintf(&b, "zedr_upgrade_hosts_total{status=%q} %d\n", st, n)
+	}
+	suspect := 0
+	if um.SuspectVersion != "" {
+		suspect = 1
+	}
+	gauge("zedr_upgrade_suspect_version", "是否存在升级失败版本隔离（1=需人工确认）", suspect)
+
 	// 事件状态分布 + MTTA：处置效率的量化口径（首次人工动作延迟）
 	if counts, err := h.deps.Services.Incident.CountByStatus(r.Context()); err == nil {
 		openish := 0

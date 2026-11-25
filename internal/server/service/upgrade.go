@@ -1,23 +1,25 @@
 package service
 
-// 探针批量升级编排（2026-11-19）。方案对标（联网调研，查阅日期 2026-11-19，
-// 关键来源：SentinelOne CISO 指南 / hackersonlineclub EDR deployment checklist /
-// AWS IoT 博客 FOTA 波次编排 / Hubble 社区 SpaceX 固件发布手册 / Rancher Fleet
-// rolloutStrategy）——业界在 CrowdStrike 2024-07 事故后收敛于同一套纪律：
+// 探针批量升级编排（2026-11-19，2026-11-25 增强）。方案对标（联网调研：
+// 2026-11-19 首轮 SentinelOne/AWS IoT/SpaceX/Rancher Fleet；2026-11-25
+// 复检 ManageEngine ring 框架与 Intune update rings）——业界在 CrowdStrike
+// 2024-07 事故后收敛于同一套纪律：
 //
 //   1. 波次/环式滚动发布（canary → 小批量 → 全量），爆炸半径优先于速度；
 //   2. 波间放自动闸门：更新成功率越限自动暂停，冻结现场等人工放行
 //      （"make the halt automatic and loud"，暂停成本=延迟，漏判成本=全舰队）；
 //   3. 每波结束做健康评估：以"版本翻转"为成功事实源，回执只做辅助判定。
 //
-// 落地形态：服务端按波次向在线主机下发 self_upgrade 指令（完全复用既有
-// agent_commands 管线与探针侧换装逻辑，探针侧零改动），每波收口后统计
-// 失败率（failed+timed_out 占比 ≥1/2 且队列未清空）自动转 paused；管理员
-// 经管理台 abort/resume。
+// 2026-11-25 增强：
+//   - 首波 canary（wave1=1 台）与波间 soak（稳定观察窗，默认关）；
+//   - 批次持久化保真：每波收口/跳过都落 KV（含 waves 历史），重启恢复
+//     的是"当前进度"而不是起点快照；恢复时校验目标版本与当前物料一致；
+//   - suspect 版本闸：熔断暂停的版本记入"可疑版本"，再次发起同版本需
+//     显式 force（对标 Red Hat/Trident 的失败版本隔离）；
+//   - 完成/中止写历史（保留最近 10 批摘要）+ 事件通知钩子 + /metrics 取数。
 //
-// 诚实边界：批次状态是内存态——服务重启丢批次进度（已下发的指令仍会照常
-// 执行，指令历史可查），不入库是刻意的 v1 取舍：批次生命周期以分钟计，
-// 持久化需要"断点续跑 + 状态机落盘"两个新概念，等真实运维需求出现再加。
+// 诚实边界：批次的"运行态"仍是内存（aborted 通道不可序列化）；KV 只存
+// 可恢复子集。升级物料的构建与放置须绕开运行中探针的本体路径（E2E 教训）。
 // 离线主机不预排队指令（避免"abort 之后离线机上线又执行"的惊吓语义），
 // 收尾时统一记 skipped_offline，漏掉的由下一轮批次覆盖。
 
@@ -69,22 +71,31 @@ const fleetPauseFailRatio = 2 // 失败数*2 >= 波内主机数 即暂停
 type UpgradeService struct {
 	repos repository.Repos
 	log   *slog.Logger
-	// persistOn 控制批次状态是否落 settings KV（S6）：重启后恢复为
-	// 暂停态等人工 resume——批次不丢，推进不自动重启（安全口径）
+	// enqueuer 是单机指令面（AgentService.EnqueueCommand）：波内逐台入队
+	// 复用同一套开关/白名单闸门，UpgradeService 自己不复制门禁逻辑。
+	// 接口注入避免 New() 构造环（AgentService 不反向依赖本服务）。
 	enqueuer commandEnqueuer
 
-	waveSize    int           // 每波下发的在线主机数上限
+	waveSize    int           // 每波下发的在线主机数上限（首波固定 1：canary）
 	waveTimeout time.Duration // 单波收口预算（含版本翻转等待）
+	waveSoak    time.Duration // 波间稳定观察窗（0=关，成功波收口后再等这么久才开下一波）
 	pollEvery   time.Duration // 波内轮询节奏；测试调小加速
 
 	mu    sync.Mutex
 	batch *fleetBatch // nil = 没有批次
 
-	// 批次持久化（S6，2026-11-21）：批次状态落 settings KV——server
-	// 重启后恢复批次（主机重新排队继续推进），而不是静默丢进度。
-	// 内存态仍是运行事实源（aborted 通道等不可序列化），KV 只存
-	// 可恢复子集；生命周期分钟级，真实运维需求出现再做全持久化。
+	// 批次持久化（S6，2026-11-21；2026-11-25 保真化）：批次状态落
+	// settings KV——每波收口/跳过都刷新，重启恢复的是当前进度而不是
+	// 起点快照。内存态仍是运行事实源（aborted 通道不可序列化）。
 	persistOn bool
+
+	// onEvent 是批次事件回调（组合根接到 IM/邮件；服务层不 import notify）。
+	// 调用一律在锁外，避免钩子回读快照造成死锁。
+	onEvent func(kind, text string)
+
+	// 累计计数（/metrics 用；进程生命周期口径）
+	batchesStarted int64
+	batchesByState map[string]int64 // 终态 -> 次数
 }
 
 // commandEnqueuer 是单机指令面的最小接口（实现：AgentService）。
@@ -104,6 +115,9 @@ type FleetSnapshot struct {
 	Waves         []FleetWaveView        `json:"waves"`
 	Summary       map[string]int         `json:"summary"`
 	Hosts         map[string]*FleetEntry `json:"hosts"`
+	// StaleReason 非空表示恢复的批次与当前物料不一致（目标版本漂移），
+	// 继续推进必然全部超时——保持暂停并在 UI 明示，要求 abort 重发。
+	StaleReason string `json:"stale_reason,omitempty"`
 }
 
 // FleetWaveView 是单波的只读投影。
@@ -115,6 +129,7 @@ type FleetWaveView struct {
 // FleetEntryID 是波内主机引用（详情在 Hosts 映射里，避免重复展开）。
 type FleetEntryID struct {
 	AgentID   string `json:"agent_id"`
+	Hostname  string `json:"hostname,omitempty"` // 发起时快照：运维报表不用查 ID 映射
 	Status    string `json:"status"`
 	CommandID string `json:"command_id,omitempty"`
 	Detail    string `json:"detail,omitempty"`
@@ -125,15 +140,16 @@ type FleetEntry = FleetEntryID
 
 // fleetBatch 是批次内部态（mu 保护）。
 type fleetBatch struct {
-	id        string
-	target    string
-	by        string
-	createdAt time.Time
-	state     string
-	queue     []string
-	waves     []*fleetWave
-	hosts     map[string]*FleetEntry
-	aborted   chan struct{} // Abort 时关闭；波内等待据此提前退出
+	id          string
+	target      string
+	by          string
+	createdAt   time.Time
+	state       string
+	staleReason string
+	queue       []string
+	waves       []*fleetWave
+	hosts       map[string]*FleetEntry
+	aborted     chan struct{} // Abort 时关闭；波内等待据此提前退出
 }
 
 // fleetWave 单波内部态。
@@ -142,7 +158,19 @@ type fleetWave struct {
 	order []string
 }
 
+// abort 幂等关闭中止信号。恢复的批次通道在 loadBatch 里已预关闭——
+// 旧实现 Abort 直接 close 会对恢复批次二次关闭 panic（11-25 单测抓到）。
+func (b *fleetBatch) abort() {
+	select {
+	case <-b.aborted:
+		return // 已关闭
+	default:
+		close(b.aborted)
+	}
+}
+
 // persistedBatch 是批次可恢复子集的 KV 形态（内存态的投影）。
+// 2026-11-25：含 waves 与每波结局——恢复的是"当前进度"，不是起点快照。
 type persistedBatch struct {
 	ID     string                 `json:"id"`
 	Target string                 `json:"target"`
@@ -150,11 +178,50 @@ type persistedBatch struct {
 	State  string                 `json:"state"`
 	Queue  []string               `json:"queue"`
 	Hosts  map[string]*FleetEntry `json:"hosts"`
+	Waves  []persistedWave        `json:"waves,omitempty"`
 }
 
-const upgradeBatchKey = "upgrade_fleet_batch"
+// persistedWave 是波次的可序列化形态（fleetWave 字段未导出）。
+type persistedWave struct {
+	Index int      `json:"index"`
+	Order []string `json:"order"`
+}
 
-func (s *UpgradeService) saveBatch(b *fleetBatch) {
+const (
+	upgradeBatchKey   = "upgrade_fleet_batch"
+	upgradeHistoryKey = "upgrade_fleet_history"
+	upgradeSuspectKey = "upgrade_suspect_version"
+)
+
+// upgradeHistoryCap 是历史批次的保留条数（摘要级，不含逐主机明细——
+// 明细在指令历史与审计；这里只用于"上一批干了什么/结果如何"的运营回顾）。
+const upgradeHistoryCap = 10
+
+// HistoryItem 是已完成批次的摘要（GET /upgrade/fleet/history）。
+type HistoryItem struct {
+	ID         string         `json:"id"`
+	Target     string         `json:"target_version"`
+	State      string         `json:"state"`
+	By         string         `json:"created_by"`
+	CreatedAt  time.Time      `json:"created_at"`
+	FinishedAt time.Time      `json:"finished_at"`
+	Total      int            `json:"total"`
+	Summary    map[string]int `json:"summary"`
+}
+
+// suspectVersion 是"失败版本隔离"记录：熔断暂停的版本。再次发起同版本
+// 批次需显式 force，防止"坏版本立即重放"（对标 Red Hat/Trident 的失败
+// 版本排除语义）。
+type suspectVersion struct {
+	Version string    `json:"version"`
+	Reason  string    `json:"reason"`
+	BatchID string    `json:"batch_id,omitempty"`
+	At      time.Time `json:"at,omitempty"`
+}
+
+// saveBatchLocked 落盘当前进度（调用方须持 mu）。每波收口/跳过时刷新，
+// 保证重启恢复的是"当前进度"而不是起点快照。
+func (s *UpgradeService) saveBatchLocked(b *fleetBatch) {
 	if !s.persistOn {
 		return
 	}
@@ -163,11 +230,21 @@ func (s *UpgradeService) saveBatch(b *fleetBatch) {
 		Queue: append([]string{}, b.queue...),
 		Hosts: b.hosts,
 	}
+	for _, w := range b.waves {
+		pb.Waves = append(pb.Waves, persistedWave{Index: w.index, Order: append([]string{}, w.order...)})
+	}
 	raw, err := json.Marshal(pb)
 	if err != nil {
 		return
 	}
 	_ = s.repos.AIConfig.SetSetting(context.Background(), upgradeBatchKey, string(raw))
+}
+
+// persistBatch 是 saveBatchLocked 的加锁包装（runWave 等锁外调用点使用）。
+func (s *UpgradeService) persistBatch(b *fleetBatch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveBatchLocked(b)
 }
 
 func (s *UpgradeService) clearBatch() {
@@ -177,7 +254,7 @@ func (s *UpgradeService) clearBatch() {
 	_ = s.repos.AIConfig.SetSetting(context.Background(), upgradeBatchKey, "")
 }
 
-// loadBatch 重启后从 KV 恢复批次（波次推进从当前队列继续）；
+// loadBatch 重启后从 KV 恢复批次（队列/主机结局/波次历史全量恢复）；
 // 无持久化批次/解析失败返回 nil——恢复失败不该阻断新批次发起。
 func (s *UpgradeService) loadBatch() *fleetBatch {
 	raw, ok, err := s.repos.AIConfig.GetSetting(context.Background(), upgradeBatchKey)
@@ -190,10 +267,14 @@ func (s *UpgradeService) loadBatch() *fleetBatch {
 	}
 	aborted := make(chan struct{})
 	close(aborted) // 恢复的批次视为已中止推进：队列保留，人工 Resume 重启推进
-	return &fleetBatch{
+	b := &fleetBatch{
 		id: pb.ID, target: pb.Target, by: pb.By, state: pb.State,
 		queue: pb.Queue, hosts: pb.Hosts, aborted: aborted,
 	}
+	for _, w := range pb.Waves {
+		b.waves = append(b.waves, &fleetWave{index: w.Index, order: w.Order})
+	}
+	return b
 }
 
 // NewUpgradeService 组装。waveSize/waveTimeout 非法值回退默认——配置错误
@@ -208,14 +289,20 @@ func NewUpgradeService(repos repository.Repos, cfg Config, enqueuer commandEnque
 	if waveTimeout <= 0 {
 		waveTimeout = 10 * time.Minute
 	}
+	waveSoak := cfg.UpgradeWaveSoak
+	if waveSoak < 0 {
+		waveSoak = 0 // 负值视同关闭（宁可快，不要负等待）
+	}
 	return &UpgradeService{
-		repos:       repos,
-		enqueuer:    enqueuer,
-		log:         log,
-		persistOn:   persistOn,
-		waveSize:    waveSize,
-		waveTimeout: waveTimeout,
-		pollEvery:   2 * time.Second,
+		repos:          repos,
+		enqueuer:       enqueuer,
+		log:            log,
+		persistOn:      persistOn,
+		waveSize:       waveSize,
+		waveTimeout:    waveTimeout,
+		waveSoak:       waveSoak,
+		pollEvery:      2 * time.Second,
+		batchesByState: map[string]int64{},
 	}
 }
 
@@ -223,9 +310,20 @@ func NewUpgradeService(repos repository.Repos, cfg Config, enqueuer commandEnque
 // （api 层）从升级包物料传入并保证文件可读——本层不摸文件系统。
 // 已是目标版本/更新的主机不入队（记 already_latest/skipped_newer），Linux
 // 探针记 skipped_linux（v1 诚实边界，回执也会写明，提前分流省一轮空跑）。
-func (s *UpgradeService) StartFleet(ctx context.Context, agentIDs []string, targetVersion, by string) (*FleetSnapshot, error) {
+func (s *UpgradeService) StartFleet(ctx context.Context, agentIDs []string, targetVersion, by string, force bool) (*FleetSnapshot, error) {
 	if strings.TrimSpace(targetVersion) == "" {
 		return nil, errors.New("目标版本为空：服务端未配置升级包版本")
+	}
+
+	// suspect 版本闸：熔断暂停的版本再发需显式 force——防止"坏版本立即
+	// 重放"（对标 Red Hat/Trident 的失败版本隔离）。force 同时清除记录，
+	// 让这一批的结果重新决定该版本的可信度。
+	if sus := s.suspect(); sus != nil && compareVersions(sus.Version, targetVersion) == 0 {
+		if !force {
+			return nil, fmt.Errorf("版本 %s 此前升级失败（%s，批次 %s）：确认仍要升级请带 force 重发",
+				sus.Version, sus.Reason, sus.BatchID)
+		}
+		s.clearSuspect()
 	}
 
 	s.mu.Lock()
@@ -254,23 +352,24 @@ func (s *UpgradeService) StartFleet(ctx context.Context, agentIDs []string, targ
 	for _, a := range agents {
 		switch {
 		case strings.Contains(strings.ToLower(a.OSVersion), "linux"):
-			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Status: hostSkippedLinux,
+			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Hostname: a.Hostname, Status: hostSkippedLinux,
 				Detail: "Linux 探针暂不支持自升级（v1 边界）"}
 		case compareVersions(a.Version, targetVersion) > 0:
-			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Status: hostSkippedNewer,
+			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Hostname: a.Hostname, Status: hostSkippedNewer,
 				Detail: fmt.Sprintf("终端版本 %s 比目标 %s 新，跳过", a.Version, targetVersion)}
 		case compareVersions(a.Version, targetVersion) == 0:
-			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Status: hostAlreadyLatest,
+			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Hostname: a.Hostname, Status: hostAlreadyLatest,
 				Detail: "已是目标版本"}
 		default:
 			// 排队主机也建 pending 条目：快照必须覆盖每一台参与主机，
 			// 否则"离线机收尾跳过"没有落点、Total 对不上参与总数
-			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Status: hostPending}
+			b.hosts[a.ID] = &FleetEntry{AgentID: a.ID, Hostname: a.Hostname, Status: hostPending}
 			b.queue = append(b.queue, a.ID)
 		}
 	}
 	s.batch = b
-	s.saveBatch(b)
+	s.batchesStarted++
+	s.saveBatchLocked(b)
 	s.log.Info("upgrade_fleet_started", "batch", b.id, "target", targetVersion,
 		"queued", len(b.queue), "total", len(agents), "by", by)
 
@@ -347,19 +446,30 @@ func (s *UpgradeService) runBatch(b *fleetBatch) {
 			s.finish(b, fleetDone)
 			return
 		}
+		// 波间 soak：成功收口后再观察一个稳定窗才开下一波——防"版本
+		// 翻转但几分钟后崩"的慢病在驱动里被整轮放行（默认 0=关）。
+		if !s.waitSoak(b) {
+			return
+		}
 	}
 }
 
 // pickOnline 从队列头部取最多 waveSize 台当前在线的终端（离线留在队列）。
+// 首波固定 1 台（canary 环）：单台故障的爆炸半径最小，也验证整条链路
+// （下载/冒烟/换装/重启/版本翻转）后才放大批量。
 func (s *UpgradeService) pickOnline(b *fleetBatch) []string {
 	s.mu.Lock()
 	pending := append([]string(nil), b.queue...)
+	limit := s.waveSize
+	if len(b.waves) == 0 && limit > 1 {
+		limit = 1
+	}
 	s.mu.Unlock()
 
 	var picked []string
 	ctx := context.Background()
 	for _, id := range pending {
-		if len(picked) >= s.waveSize {
+		if len(picked) >= limit {
 			break
 		}
 		a, err := s.repos.Agents.ByID(ctx, id)
@@ -388,9 +498,25 @@ func (s *UpgradeService) pickOnline(b *fleetBatch) []string {
 	return picked
 }
 
+// anyOnline 只探查队列里是否有在线主机，**不消费队列**——waitForOnline
+// 用它做点名。旧实现直接调 pickOnline，会把"宽限窗内上线"的主机从队列
+// 摘掉却不入波（2026-11-25 修：这台主机永远停在 pending，批次带病收尾）。
+func (s *UpgradeService) anyOnline(b *fleetBatch) bool {
+	s.mu.Lock()
+	q := append([]string(nil), b.queue...)
+	s.mu.Unlock()
+	ctx := context.Background()
+	for _, id := range q {
+		a, err := s.repos.Agents.ByID(ctx, id)
+		if err == nil && a != nil && a.Status == domain.AgentOnline {
+			return true
+		}
+	}
+	return false
+}
+
 // waitForOnline 离线宽限窗：总窗长 waveTimeout，每 pollEvery 重新点名一次。
 // 返回 false=窗满仍无人上线（调用方收尾），true=有人上线（继续主循环）。
-// Abort 提前返回 false（主循环的状态检查会接住）。
 func (s *UpgradeService) waitForOnline(b *fleetBatch) bool {
 	deadline := time.Now().Add(s.waveTimeout)
 	for time.Now().Before(deadline) {
@@ -403,11 +529,35 @@ func (s *UpgradeService) waitForOnline(b *fleetBatch) bool {
 		if s.batchState(b) != fleetRunning {
 			return false
 		}
-		if len(s.pickOnline(b)) > 0 {
+		if s.anyOnline(b) {
 			return true
 		}
 	}
 	return false
+}
+
+// waitSoak 波间稳定观察窗（默认 0=关）：中止/状态变化可提前结束。
+func (s *UpgradeService) waitSoak(b *fleetBatch) bool {
+	if s.waveSoak <= 0 {
+		return true
+	}
+	deadline := time.Now().Add(s.waveSoak)
+	for time.Now().Before(deadline) {
+		select {
+		case <-b.aborted:
+			return false
+		default:
+		}
+		if s.batchState(b) != fleetRunning {
+			return false
+		}
+		step := s.pollEvery
+		if rem := time.Until(deadline); rem < step {
+			step = rem
+		}
+		time.Sleep(step)
+	}
+	return true
 }
 
 // runWave 执行一波：下发指令 → 轮询等收口（版本翻转/回执）→ 熔断评估。
@@ -420,7 +570,11 @@ func (s *UpgradeService) runWave(b *fleetBatch, picked []string) bool {
 	wave.index = len(b.waves) + 1
 	b.waves = append(b.waves, wave)
 	for _, id := range picked {
-		b.hosts[id] = &FleetEntry{AgentID: id, Status: hostPending}
+		hostname := ""
+		if prev := b.hosts[id]; prev != nil {
+			hostname = prev.Hostname // 保留发起时快照的主机名
+		}
+		b.hosts[id] = &FleetEntry{AgentID: id, Hostname: hostname, Status: hostPending}
 	}
 	s.mu.Unlock()
 	s.log.Info("upgrade_wave_started", "batch", b.id, "wave", wave.index, "hosts", len(picked))
@@ -474,12 +628,20 @@ func (s *UpgradeService) runWave(b *fleetBatch, picked []string) bool {
 		state := s.batch.state
 		s.mu.Unlock()
 		if state == fleetPaused {
+			// 记录可疑版本：同版本重发需显式 force（失败版本隔离）
+			s.setSuspect(b.target, fmt.Sprintf("第 %d 波失败率 %d/%d", wave.index, failures, len(picked)), b.id)
 			s.log.Warn("upgrade_fleet_paused", "batch", b.id, "wave", wave.index,
 				"failures", failures, "wave_size", len(picked),
 				"hint", "失败率过半，已冻结后续波次；排查后 resume 或 abort")
+			s.persistBatch(b)
+			s.emitEvent(fleetPaused, fmt.Sprintf("批量升级已暂停：v%s 第 %d 波失败率 %d/%d（批次 %s），请到控制台排查后恢复或中止",
+				b.target, wave.index, failures, len(picked), b.id))
 			return true
 		}
 	}
+	// 波收口即落盘：重启恢复的是当前进度（队列/结局/波次历史），
+	// 而不是起点快照（2026-11-25 保真化）
+	s.persistBatch(b)
 	return true
 }
 
@@ -557,33 +719,47 @@ func (s *UpgradeService) skipRemaining(b *fleetBatch, status, detail string) {
 	for _, id := range rest {
 		s.setHost(b, id, status, detail)
 	}
+	s.persistBatch(b)
 }
 
 // Abort 中止批次：running/paused 都可以中止。已下发未执行的指令不召回
 // （agent_commands 没有召回语义）——探针拿到照常执行，快照里如实保留
-// pending，由指令历史追踪。
+// pending，由指令历史追踪。中止后写历史并通知（批次责任闭环）。
 func (s *UpgradeService) Abort() (*FleetSnapshot, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.batch == nil {
+		s.mu.Unlock()
 		return nil, errors.New("没有升级批次")
 	}
 	switch s.batch.state {
 	case fleetRunning, fleetPaused:
 		s.batch.state = fleetAborted
-		close(s.batch.aborted)
+		s.batch.abort()
+		s.batchesByState[fleetAborted]++
+		snap := s.snapshotLocked(s.batch)
+		summary := s.summarizeLocked(s.batch)
 		s.clearBatch()
-		s.log.Warn("upgrade_fleet_aborted", "batch", s.batch.id, "by", s.batch.by)
-		return s.snapshotLocked(s.batch), nil
+		s.mu.Unlock()
+		s.appendHistory(snap, summary)
+		s.log.Warn("upgrade_fleet_aborted", "batch", snap.ID, "by", snap.CreatedBy)
+		s.emitEvent(fleetAborted, fmt.Sprintf("批量升级已中止：v%s（批次 %s，剩余 %d 台未处理）",
+			snap.TargetVersion, snap.ID, snap.QueueRemain))
+		return snap, nil
 	default:
-		return nil, fmt.Errorf("批次已结束（%s），无需中止", s.batch.state)
+		st := s.batch.state
+		s.mu.Unlock()
+		return nil, fmt.Errorf("批次已结束（%s），无需中止", st)
 	}
 }
 
-// Restore 重启后从 settings KV 恢复批次：队列/主机结局保留，状态置为
-// paused——推进不自动重启（重启后 runBatch 上下文已断），人工 Resume
-// 继续（安全口径：升级影响面必须有人放行）。
-func (s *UpgradeService) Restore() {
+// Restore 重启后从 settings KV 恢复批次：队列/主机结局/波次历史保留，
+// 状态置为 paused——推进不自动重启（重启后 runBatch 上下文已断），人工
+// Resume 继续（安全口径：升级影响面必须有人放行）。
+//
+// currentVersion 是服务端当前配置的目标版本：与批次目标不一致（运维在
+// 重启窗口里换了物料）时标记 staleReason 并保持暂停——继续推进必然
+// 全部超时（探针会升到新版本，而编排还在等旧版本的版本翻转）。
+func (s *UpgradeService) Restore(currentVersion string) {
 	b := s.loadBatch()
 	if b == nil {
 		return
@@ -594,15 +770,24 @@ func (s *UpgradeService) Restore() {
 		return
 	}
 	b.state = fleetPaused
+	if currentVersion == "" || compareVersions(b.target, currentVersion) != 0 {
+		b.staleReason = fmt.Sprintf("服务端物料版本为 %q，与批次目标 %s 不一致：请 abort 后按新版本重新发起",
+			currentVersion, b.target)
+	}
 	s.batch = b
 	s.mu.Unlock()
 	if s.log != nil {
-		s.log.Info("upgrade_fleet_restored", "batch", b.id, "target", b.target,
-			"queue_remain", len(b.queue))
+		fields := []any{"batch", b.id, "target", b.target, "queue_remain", len(b.queue),
+			"waves", len(b.waves)}
+		if b.staleReason != "" {
+			fields = append(fields, "stale_reason", b.staleReason)
+		}
+		s.log.Info("upgrade_fleet_restored", fields...)
 	}
 }
 
-// Resume 恢复暂停的批次（熔断后人工放行）。
+// Resume 恢复暂停的批次（熔断后人工放行）。 stale 批次不允许恢复——
+// 目标版本已漂移，继续推进只会制造全量超时。
 func (s *UpgradeService) Resume() (*FleetSnapshot, error) {
 	s.mu.Lock()
 	if s.batch == nil {
@@ -614,11 +799,17 @@ func (s *UpgradeService) Resume() (*FleetSnapshot, error) {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("批次不在暂停态（当前 %s）", st)
 	}
+	if s.batch.staleReason != "" {
+		reason := s.batch.staleReason
+		s.mu.Unlock()
+		return nil, fmt.Errorf("批次已失效：%s", reason)
+	}
 	s.batch.state = fleetRunning
 	b := s.batch
 	s.mu.Unlock()
 
 	s.log.Info("upgrade_fleet_resumed", "batch", b.id)
+	s.persistBatch(b)
 	go s.runBatch(b)
 	return s.Snapshot(), nil
 }
@@ -646,16 +837,176 @@ func (s *UpgradeService) enqueue(ctx context.Context, id, by string) (*domain.Ag
 	return s.enqueuer.EnqueueCommand(ctx, id, "self_upgrade", "", by)
 }
 
+// ---------------------------------------------------------------- 对外取数/接线
+
+// SetEventHook 注册批次事件回调（paused/done/aborted）。组合根把它接到
+// IM/邮件渠道；服务层不 import notify，保持分层。
+func (s *UpgradeService) SetEventHook(fn func(kind, text string)) {
+	s.mu.Lock()
+	s.onEvent = fn
+	s.mu.Unlock()
+}
+
+// emitEvent 锁外调用钩子（钩子可能回读快照，锁内调用会死锁）。
+func (s *UpgradeService) emitEvent(kind, text string) {
+	s.mu.Lock()
+	fn := s.onEvent
+	s.mu.Unlock()
+	if fn != nil {
+		fn(kind, text)
+	}
+}
+
+// WaveParams 暴露波次参数（available 端点展示真实配置，避免前端文案与
+// 服务端配置漂移——旧版前端硬编码"每波 10 台"在配置改成 3 后会说谎）。
+func (s *UpgradeService) WaveParams() (size int, timeout, soak time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waveSize, s.waveTimeout, s.waveSoak
+}
+
+// SuspectInfo 当前可疑版本（无则空串）。
+func (s *UpgradeService) SuspectInfo() (version, reason string) {
+	if sus := s.suspect(); sus != nil {
+		return sus.Version, sus.Reason
+	}
+	return "", ""
+}
+
+func (s *UpgradeService) suspect() *suspectVersion {
+	if !s.persistOn {
+		return nil
+	}
+	raw, ok, err := s.repos.AIConfig.GetSetting(context.Background(), upgradeSuspectKey)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var sus suspectVersion
+	if json.Unmarshal([]byte(raw), &sus) != nil || sus.Version == "" {
+		return nil
+	}
+	return &sus
+}
+
+func (s *UpgradeService) setSuspect(version, reason, batchID string) {
+	if !s.persistOn {
+		return
+	}
+	raw, err := json.Marshal(suspectVersion{Version: version, Reason: reason, BatchID: batchID, At: time.Now()})
+	if err != nil {
+		return
+	}
+	_ = s.repos.AIConfig.SetSetting(context.Background(), upgradeSuspectKey, string(raw))
+	s.log.Warn("upgrade_version_suspect", "version", version, "reason", reason,
+		"hint", "同版本再次发起需显式 force；修复后换新版本号即可绕过")
+}
+
+func (s *UpgradeService) clearSuspect() {
+	if !s.persistOn {
+		return
+	}
+	_ = s.repos.AIConfig.SetSetting(context.Background(), upgradeSuspectKey, "")
+}
+
+// UpgradeMetrics 是 /metrics 的取数投影（当前/最近一批 + 进程累计计数）。
+type UpgradeMetrics struct {
+	Active          bool
+	State           string
+	Target          string
+	QueueRemain     int
+	LastSummary     map[string]int
+	BatchesStarted  int64
+	BatchesByState  map[string]int64
+	SuspectVersion  string
+}
+
+// Metrics 汇总升级面指标（无批次时只返回累计计数）。
+func (s *UpgradeService) Metrics() UpgradeMetrics {
+	s.mu.Lock()
+	m := UpgradeMetrics{
+		BatchesStarted: s.batchesStarted,
+		BatchesByState: map[string]int64{},
+	}
+	for k, v := range s.batchesByState {
+		m.BatchesByState[k] = v
+	}
+	if b := s.batch; b != nil {
+		m.Active = b.state == fleetRunning || b.state == fleetPaused
+		m.State = b.state
+		m.Target = b.target
+		m.QueueRemain = len(b.queue)
+		m.LastSummary = s.summarizeLocked(b)
+	}
+	s.mu.Unlock()
+	if sus := s.suspect(); sus != nil {
+		m.SuspectVersion = sus.Version
+	}
+	return m
+}
+
+// History 最近完成的批次摘要（新→旧，最多 upgradeHistoryCap 条）。
+func (s *UpgradeService) History() []HistoryItem {
+	if !s.persistOn {
+		return nil
+	}
+	raw, ok, err := s.repos.AIConfig.GetSetting(context.Background(), upgradeHistoryKey)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var items []HistoryItem
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return nil
+	}
+	return items
+}
+
+// appendHistory 把完成的批次摘要插入历史环形表（新→旧，容量上限）。
+func (s *UpgradeService) appendHistory(snap *FleetSnapshot, summary map[string]int) {
+	if !s.persistOn || snap == nil {
+		return
+	}
+	items := s.History()
+	item := HistoryItem{
+		ID: snap.ID, Target: snap.TargetVersion, State: snap.State, By: snap.CreatedBy,
+		CreatedAt: snap.CreatedAt, FinishedAt: time.Now(), Total: snap.Total, Summary: summary,
+	}
+	items = append([]HistoryItem{item}, items...)
+	if len(items) > upgradeHistoryCap {
+		items = items[:upgradeHistoryCap]
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	_ = s.repos.AIConfig.SetSetting(context.Background(), upgradeHistoryKey, string(raw))
+}
+
 func (s *UpgradeService) finish(b *fleetBatch, state string) {
 	s.mu.Lock()
 	s.batch.state = state
-	s.mu.Unlock()
+	s.batchesByState[state]++
+	summary := s.summarizeLocked(s.batch)
+	snap := s.snapshotLocked(s.batch)
 	s.clearBatch()
-	summary := s.summarize(b)
-	s.log.Info("upgrade_fleet_finished", "batch", b.id, "state", state,
+	s.mu.Unlock()
+
+	s.appendHistory(snap, summary)
+	// 干净收尾（零失败/零超时）= 该版本被全量验证通过：解除可疑版本
+	// 标记，下一轮同版本批次不再需要 force。
+	if state == fleetDone && summary[hostFailed]+summary[hostTimedOut] == 0 {
+		s.clearSuspect()
+	}
+	s.log.Info("upgrade_fleet_finished", "batch", snap.ID, "state", state,
 		"success", summary[hostSuccess], "already_latest", summary[hostAlreadyLatest],
 		"failed", summary[hostFailed], "timed_out", summary[hostTimedOut],
 		"skipped_offline", summary[hostSkippedOffline])
+	text := fmt.Sprintf("批量升级完成：v%s（批次 %s）成功 %d / 已是最新 %d / 失败 %d / 超时 %d / 离线跳过 %d",
+		snap.TargetVersion, snap.ID, summary[hostSuccess], summary[hostAlreadyLatest],
+		summary[hostFailed], summary[hostTimedOut], summary[hostSkippedOffline])
+	if summary[hostFailed]+summary[hostTimedOut] > 0 {
+		text += "；存在失败主机，请到控制台查看原因"
+	}
+	s.emitEvent(state, text)
 }
 
 func (s *UpgradeService) batchState(b *fleetBatch) string {
@@ -741,16 +1092,17 @@ func (s *UpgradeService) snapshotLocked(b *fleetBatch) *FleetSnapshot {
 		Total:         len(b.hosts),
 		QueueRemain:   len(b.queue),
 		Hosts:         map[string]*FleetEntry{},
+		StaleReason:   b.staleReason,
 	}
 	for id, e := range b.hosts {
-		snap.Hosts[id] = &FleetEntry{AgentID: e.AgentID, Status: e.Status,
+		snap.Hosts[id] = &FleetEntry{AgentID: e.AgentID, Hostname: e.Hostname, Status: e.Status,
 			CommandID: e.CommandID, Detail: e.Detail}
 	}
 	for _, w := range b.waves {
 		view := FleetWaveView{Index: w.index}
 		for _, id := range w.order {
 			e := b.hosts[id]
-			view.Hosts = append(view.Hosts, FleetEntryID{AgentID: id,
+			view.Hosts = append(view.Hosts, FleetEntryID{AgentID: id, Hostname: e.Hostname,
 				Status: e.Status, CommandID: e.CommandID, Detail: e.Detail})
 		}
 		snap.Waves = append(snap.Waves, view)

@@ -15,17 +15,22 @@ import (
 
 // TestUpgradeAvailable 验证升级物料元信息端点：未启用时 enabled=false
 // （前端据此静默隐藏升级入口，而不是报错刷屏），配置了开关与包后返回
-// 版本与包大小。
+// 版本/包大小/波次真实参数/可疑版本（前端文案与 force 勾选取自这里）。
 func TestUpgradeAvailable(t *testing.T) {
 	env := newTestEnv(t)
 	var out struct {
-		Enabled bool   `json:"enabled"`
-		Version string `json:"version"`
-		Size    int64  `json:"size"`
+		Enabled     bool   `json:"enabled"`
+		Version     string `json:"version"`
+		Size        int64  `json:"size"`
+		WaveSize    int    `json:"wave_size"`
+		SuspectVers string `json:"suspect_version"`
 	}
 	env.doJSON(http.MethodGet, "/api/v1/upgrade/available", nil, http.StatusOK, env.token, &out)
 	if out.Enabled || out.Version != "" {
 		t.Fatalf("未配置升级包时 enabled 应为 false: %+v", out)
+	}
+	if out.WaveSize != 10 {
+		t.Fatalf("默认波次参数应为 10，实际 %d", out.WaveSize)
 	}
 
 	pkg := filepath.Join(t.TempDir(), "zedr-agent.exe")
@@ -40,6 +45,9 @@ func TestUpgradeAvailable(t *testing.T) {
 	env2.doJSON(http.MethodGet, "/api/v1/upgrade/available", nil, http.StatusOK, env2.token, &out)
 	if !out.Enabled || out.Version != "9.9.9" || out.Size != int64(len("fake-agent-binary")) {
 		t.Fatalf("升级物料元信息不匹配: %+v", out)
+	}
+	if out.WaveSize != 10 || out.SuspectVers != "" {
+		t.Fatalf("波次参数/可疑版本不匹配: %+v", out)
 	}
 }
 
@@ -112,7 +120,7 @@ func TestFleetUpgradeAPI(t *testing.T) {
 		d.UpgradeEnabled = true
 		d.UpgradeFile = pkg
 		d.UpgradeVersion = "9.9.9"
-	}, func(c *service.Config) { c.UpgradeEnabled = true })
+	}, func(c *service.Config) { c.UpgradeEnabled = true; c.UpgradeBatchPersist = true })
 	env.agent = env.enrollAgent()
 	// 注册默认 version="test"（非数字段比较退化为字符串，"test">"9.9.9"
 	// 会被当"更新版本"跳过）；心跳成数值版本让主机进入升级队列
@@ -152,4 +160,21 @@ func TestFleetUpgradeAPI(t *testing.T) {
 	// 重复中止 / 恢复非暂停批次 → 400
 	env.doJSON(http.MethodPost, "/api/v1/upgrade/fleet/abort", nil, http.StatusBadRequest, env.token, nil)
 	env.doJSON(http.MethodPost, "/api/v1/upgrade/fleet/resume", nil, http.StatusBadRequest, env.token, nil)
+
+	// 历史留存：中止批次进历史（摘要级）
+	var hist struct {
+		Items []struct {
+			State  string `json:"state"`
+			Target string `json:"target_version"`
+		} `json:"items"`
+	}
+	env.doJSON(http.MethodGet, "/api/v1/upgrade/fleet/history", nil, http.StatusOK, env.token, &hist)
+	if len(hist.Items) != 1 || hist.Items[0].State != "aborted" || hist.Items[0].Target != "9.9.9" {
+		t.Fatalf("历史摘要不对: %+v", hist.Items)
+	}
+
+	// force 语义：正常接受（本环境无 suspect，force 只是透传）
+	env.doJSON(http.MethodPost, "/api/v1/upgrade/fleet", map[string]any{"force": true},
+		http.StatusOK, env.token, &started)
+	env.doJSON(http.MethodPost, "/api/v1/upgrade/fleet/abort", nil, http.StatusOK, env.token, &started)
 }

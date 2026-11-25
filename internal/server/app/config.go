@@ -70,9 +70,14 @@ type Config struct {
 	// 版本只升不降、方向不可逆——"包已就位但还没准备好放号"是真实运维状态
 	// （先传包、验证、再开放），所以除物料外还需要显式的意图开关。
 	UpgradeEnabled bool
-	// UpgradeWaveSize/WaveTimeout 是批量升级的波次参数（0=服务层默认 10/10m）。
+	// UpgradeWaveSize/WaveTimeout/WaveSoak 是批量升级的波次参数（0=服务层
+	// 默认 10 台/10min/关）：首波固定 1 台（canary），WaveSoak 是波间稳定
+	// 观察窗——成功波收口后再等这么久才开下一波，防慢病整轮放行。
 	UpgradeWaveSize    int
 	UpgradeWaveTimeout time.Duration
+	UpgradeWaveSoak    time.Duration
+	// UpgradeBatchPersist 批次/历史/可疑版本落 settings KV（默认开）：
+	// server 重启后批次恢复为暂停态等人工 resume，不静默丢进度（S6）。
 	UpgradeBatchPersist bool
 	// DeployPackage/DeployVersion 是"接入新主机"部署包（zip：探针+托盘+安装脚本）。
 	// 与自升级包的区别：面向还没装探针的新机器，由管理台管理员经 JWT 下载；
@@ -215,6 +220,7 @@ func LoadConfig() (*Config, error) {
 	// 而不是静默丢进度（S6；关闭=重启即丢，只适合纯测试）
 	c.UpgradeBatchPersist = l.Bool("HG_SERVER_UPGRADE_BATCH_PERSIST", true)
 	c.UpgradeWaveTimeout = l.Duration("HG_SERVER_UPGRADE_WAVE_TIMEOUT", 10*time.Minute)
+	c.UpgradeWaveSoak = l.Duration("HG_SERVER_UPGRADE_WAVE_SOAK", 0)
 	c.DeployPackage = l.Env("HG_SERVER_DEPLOY_PACKAGE", "")
 	c.DeployVersion = l.Env("HG_SERVER_DEPLOY_VERSION", "")
 	c.LiveQueryEnabled = l.Bool("HG_SERVER_LIVEQUERY_ENABLED", true)

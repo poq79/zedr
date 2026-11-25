@@ -251,6 +251,7 @@ func Router(d Deps) http.Handler {
 	// service/upgrade.go。批次状态只对 admin 开放——升级是全舰队影响面。
 	mux.Handle("POST /api/v1/upgrade/fleet", adminOnly(adminH.startFleetUpgrade))
 	mux.Handle("GET /api/v1/upgrade/fleet", adminOnly(adminH.fleetUpgradeStatus))
+	mux.Handle("GET /api/v1/upgrade/fleet/history", adminOnly(adminH.fleetUpgradeHistory))
 	mux.Handle("POST /api/v1/upgrade/fleet/abort", adminOnly(adminH.abortFleetUpgrade))
 	mux.Handle("POST /api/v1/upgrade/fleet/resume", adminOnly(adminH.resumeFleetUpgrade))
 	// 检测演练：发起（analyst+，服务端总开关 HG_SERVER_DRILL_ENABLED 把门）

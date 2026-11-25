@@ -60,6 +60,21 @@ func New() (*App, error) {
 	log := logx.New(logx.Options{Level: cfg.LogLevel, Format: cfg.LogFormat})
 	log.Info("server_starting", "env", cfg.Env, "version", Version, "addr", cfg.Addr)
 
+	// 升级物料启动自检：开关开了但物料缺失/不可读是常见配置事故（先传包
+	// 忘了？路径写错？），启动时喊出来比等第一次发起时才 503 好排查。
+	// 只告警不阻断：升级面故障不该影响检测面启动。
+	if cfg.UpgradeEnabled {
+		st, statErr := os.Stat(cfg.UpgradeFile)
+		switch {
+		case cfg.UpgradeFile == "" || cfg.UpgradeVersion == "":
+			log.Warn("upgrade_enabled_material_missing",
+				"hint", "已启用探针自升级但未配置 HG_SERVER_UPGRADE_FILE/VERSION，升级入口将按不可用处理")
+		case statErr != nil || st.IsDir():
+			log.Warn("upgrade_enabled_material_unreadable", "file", cfg.UpgradeFile,
+				"err", statErr, "hint", "升级包路径不可读，管理台升级入口将不可用")
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -123,6 +138,8 @@ func New() (*App, error) {
 		UpgradeEnabled:        cfg.UpgradeEnabled,
 		UpgradeWaveSize:       cfg.UpgradeWaveSize,
 		UpgradeWaveTimeout:    cfg.UpgradeWaveTimeout,
+		UpgradeWaveSoak:       cfg.UpgradeWaveSoak,
+		UpgradeVersion:        cfg.UpgradeVersion,
 		UpgradeBatchPersist:   cfg.UpgradeBatchPersist,
 		IsolationEnabled:      cfg.IsolationEnabled,
 		SensorOfflineAlerts:   cfg.SensorOfflineAlerts,
@@ -407,6 +424,21 @@ func New() (*App, error) {
 			"addr", cfg.Addr,
 			"hint", "未启用 TLS 也未声明代理终结，管理台与探针通道为明文（配置 HG_SERVER_TLS_CERT/KEY 或 HG_SERVER_TLS_TERMINATED）")
 	}
+
+	// 升级批次事件接通知渠道（IM/邮件 TextSender；webhook/syslog 无文本
+	// 端点自动跳过，与简报推送同口径）。事件只给运营信号，不含主机明细
+	// ——明细在控制台批次快照里。
+	svc.Upgrade.SetEventHook(func(kind, text string) {
+		for _, ch := range channels {
+			ts, ok := ch.(notify.TextSender)
+			if !ok {
+				continue
+			}
+			if err := ts.SendText(text); err != nil {
+				log.Warn("upgrade_notify_failed", "kind", kind, "err", err)
+			}
+		}
+	})
 
 	return &App{
 		Cfg:         cfg,

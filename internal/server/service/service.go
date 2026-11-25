@@ -34,11 +34,17 @@ type Config struct {
 	IsolationEnabled bool
 	// UpgradeWaveSize/WaveTimeout 是批量升级编排的波次参数（0=服务内默认
 	// 10 台 / 10min）：波次越小爆炸半径越小，但批次拖得越长——按舰队规模
-	// 与维护窗口权衡。
+	// 与维护窗口权衡。首波固定 1 台（canary），不受 WaveSize 影响。
 	UpgradeWaveSize    int
 	UpgradeWaveTimeout time.Duration
-	// UpgradeBatchPersist 批次状态落 settings KV（S6）：server 重启后
-	// 批次恢复为暂停态等人工 resume，而不是静默丢进度
+	// UpgradeWaveSoak 是波间稳定观察窗（0=关）：成功波收口后再等这么久
+	// 才开下一波，防"版本翻转但几分钟后崩"的慢病被整轮放行。
+	UpgradeWaveSoak time.Duration
+	// UpgradeVersion 是当前配置的目标版本：恢复持久化批次时校验目标
+	// 是否漂移（漂移批次置 stale，拒绝 Resume，要求 abort 重发）。
+	UpgradeVersion string
+	// UpgradeBatchPersist 批次/历史/可疑版本落 settings KV（S6）：server
+	// 重启后批次恢复为暂停态等人工 resume，而不是静默丢进度（默认开）。
 	UpgradeBatchPersist bool
 	// SensorOfflineAlerts/Severity 是传感器失联告警（SEN-OFFLINE）的开关
 	// 与严重度，语义见 app.Config 同名字段注释。
@@ -85,8 +91,9 @@ func New(repos repository.Repos, tokens *auth.Manager, cfg Config, log *slog.Log
 	sensor := &SensorWatchService{repos: repos, bus: bus, cfg: cfg, log: log}
 	agent := &AgentService{repos: repos, cfg: cfg, log: log, sensor: sensor}
 	upgrade := NewUpgradeService(repos, cfg, agent, log)
-	// S6：server 重启后从 KV 恢复批次为暂停态，人工 resume 继续——批次不静默丢进度
-	upgrade.Restore()
+	// S6：server 重启后从 KV 恢复批次为暂停态，人工 resume 继续——批次不
+	// 静默丢进度；恢复时校验目标版本与当前物料（漂移则置 stale 拒推进）。
+	upgrade.Restore(cfg.UpgradeVersion)
 
 	return &Services{
 		Auth:     &AuthService{repos: repos, tokens: tokens, log: log},

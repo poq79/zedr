@@ -5,10 +5,12 @@ package service
 // 10ms / waveTimeout 2s）换取可接受的运行时长，语义与生产值完全一致。
 
 import (
+	"encoding/json"
 	"context"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +28,11 @@ type fleetHarness struct {
 }
 
 func newFleetHarness(t *testing.T, waveSize int, timeout time.Duration) (*fleetHarness, func(ctx context.Context) []domain.AgentCommand) {
+	return newFleetHarnessCfg(t, waveSize, timeout, 0, false)
+}
+
+// newFleetHarnessCfg 额外放开 soak 与批次持久化（11-25 增强用例）。
+func newFleetHarnessCfg(t *testing.T, waveSize int, timeout, soak time.Duration, persist bool) (*fleetHarness, func(ctx context.Context) []domain.AgentCommand) {
 	t.Helper()
 	ctx := context.Background()
 	store, repos, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "fleet.db"))
@@ -36,7 +43,10 @@ func newFleetHarness(t *testing.T, waveSize int, timeout time.Duration) (*fleetH
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	agent := &AgentService{repos: repos, cfg: Config{UpgradeEnabled: true}, log: log}
-	svc := NewUpgradeService(repos, Config{UpgradeWaveSize: waveSize, UpgradeWaveTimeout: timeout}, agent, log)
+	svc := NewUpgradeService(repos, Config{
+		UpgradeWaveSize: waveSize, UpgradeWaveTimeout: timeout,
+		UpgradeWaveSoak: soak, UpgradeBatchPersist: persist,
+	}, agent, log)
 	svc.pollEvery = 10 * time.Millisecond
 
 	return &fleetHarness{
@@ -65,6 +75,19 @@ func (h *fleetHarness) seedAgent(t *testing.T, id, version string) {
 	if err := h.svc.repos.Agents.Upsert(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// persistedBatch 读取当前落盘批次（测试用：断言"波收口已持久化"）。
+func (h *fleetHarness) persistedBatch() *persistedBatch {
+	raw, ok, err := h.svc.repos.AIConfig.GetSetting(context.Background(), upgradeBatchKey)
+	if err != nil || !ok || raw == "" {
+		return nil
+	}
+	var pb persistedBatch
+	if json.Unmarshal([]byte(raw), &pb) != nil {
+		return nil
+	}
+	return &pb
 }
 
 // waitTerminal 轮询到批次离开 running/paused 活跃态（或超时）。
@@ -114,7 +137,7 @@ func TestFleetWaveProgression(t *testing.T) {
 		h.seedAgent(t, id, "1.0.0")
 	}
 
-	snap, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin")
+	snap, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +169,7 @@ func TestFleetPauseOnFailures(t *testing.T) {
 		h.seedAgent(t, id, "1.0.0")
 	}
 
-	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin"); err != nil {
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -203,7 +226,7 @@ func TestFleetAbort(t *testing.T) {
 		h.seedAgent(t, id, "1.0.0")
 	}
 
-	snap, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin")
+	snap, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +258,7 @@ func TestFleetAbort(t *testing.T) {
 	_ = snap
 
 	// 中止后再发起 → 上一批次已结束，可以重新发起
-	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin"); err != nil {
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
 		t.Fatalf("aborted 后应可重新发起: %v", err)
 	}
 	if _, err := h.svc.Abort(); err != nil {
@@ -257,7 +280,7 @@ func TestFleetOfflineSkip(t *testing.T) {
 	}
 
 	final := func() *FleetSnapshot {
-		if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin"); err != nil {
+		if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
 			t.Fatal(err)
 		}
 		// 在线那台升级成功（快照拿到指令 ID 后立即回执+翻转）
@@ -312,7 +335,7 @@ func TestFleetStartFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin"); err != nil {
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -340,7 +363,7 @@ func TestFleetSingleHostNoPause(t *testing.T) {
 	h, _ := newFleetHarness(t, 5, 2*time.Second)
 	h.seedAgent(t, "solo", "1.0.0")
 
-	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin"); err != nil {
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -384,5 +407,282 @@ func TestCompareVersionsNumeric(t *testing.T) {
 		if got := compareVersions(c.a, c.b); got != c.want {
 			t.Fatalf("compareVersions(%s,%s)=%d, want %d", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+// ---------------------------------------------------------------- 11-25 增强用例
+
+// TestFleetPersistFidelityAcrossRestart 持久化保真：波 1（canary 1 台）
+// 成功后"重启"——新服务从 KV 恢复的是当前进度（波 1 结局 + 剩余队列），
+// 不是起点快照。恢复为 paused，不自动推进。
+func TestFleetPersistFidelityAcrossRestart(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 30*time.Second, 0, true)
+	for _, id := range []string{"a1", "a2", "a3"} {
+		h.seedAgent(t, id, "1.0.0")
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 波 1 是 canary 1 台：等它拿到指令并模拟成功；随后等"波收口落盘"
+	// 真正发生（KV 里出现波 1 结局）——持久化以波为边界，测试不能抢跑。
+	// 波 1 抽到哪台由 List 顺序决定，断言必须跟随实际主机 ID。
+	var waveHost string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s := h.svc.Snapshot()
+		if s != nil && len(s.Waves) >= 1 && len(s.Waves[0].Hosts) == 1 {
+			waveHost = s.Waves[0].Hosts[0].AgentID
+			if s.Waves[0].Hosts[0].CommandID != "" && s.Waves[0].Hosts[0].Status == "pending" {
+				h.ups(context.Background(), waveHost, "2.0.0")
+			}
+			if persisted := h.persistedBatch(); persisted != nil &&
+				len(persisted.Waves) >= 1 && persisted.Hosts[waveHost] != nil &&
+				persisted.Hosts[waveHost].Status == "success" {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if waveHost == "" {
+		t.Fatal("波 1 未出现")
+	}
+
+	// "重启"：同一仓储上新建服务实例，按当前物料版本恢复
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc2 := NewUpgradeService(h.svc.repos, Config{
+		UpgradeWaveSize: 5, UpgradeWaveTimeout: 30 * time.Second, UpgradeBatchPersist: true,
+	}, h.svc.enqueuer, log)
+	svc2.pollEvery = 10 * time.Millisecond
+	svc2.Restore("2.0.0")
+
+	snap := svc2.Snapshot()
+	if snap == nil {
+		t.Fatal("持久化批次应可恢复")
+	}
+	if snap.State != "paused" {
+		t.Fatalf("恢复后应为 paused（人工放行），实际 %s", snap.State)
+	}
+	if snap.StaleReason != "" {
+		t.Fatalf("同版本恢复不应 stale: %s", snap.StaleReason)
+	}
+	if len(snap.Waves) < 1 || snap.Waves[0].Hosts[0].Status != "success" {
+		t.Fatalf("波 1 结局应随批次恢复，实际 %+v", snap.Waves)
+	}
+	// 波 2 进行中重启：KV 里是"波 1 收口后"的状态（波 2 主机回到队列），
+	// 恢复后剩余 2 台排队——Resume 会重新入队（重复指令对探针是无害的
+	// no-op，报告口径正确优先于绝对去重）
+	if snap.QueueRemain != 2 {
+		t.Fatalf("恢复后队列应为剩余 2 台，实际 %d", snap.QueueRemain)
+	}
+	if snap.Hosts[waveHost].Status != "success" {
+		t.Fatalf("波 1 主机应为 success，实际 %+v", snap.Hosts[waveHost])
+	}
+}
+
+// TestFleetRestoreStaleVersion 恢复时目标版本漂移（运维在重启窗口换了
+// 物料）：保持 paused 且标记 stale，Resume 被拒，要求 abort 重发。
+func TestFleetRestoreStaleVersion(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 30*time.Second, 0, true)
+	for _, id := range []string{"a1", "a2"} {
+		h.seedAgent(t, id, "1.0.0")
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc2 := NewUpgradeService(h.svc.repos, Config{
+		UpgradeWaveSize: 5, UpgradeWaveTimeout: 30 * time.Second, UpgradeBatchPersist: true,
+	}, h.svc.enqueuer, log)
+	svc2.pollEvery = 10 * time.Millisecond
+	svc2.Restore("3.0.0") // 物料已换到 3.0.0
+
+	snap := svc2.Snapshot()
+	if snap == nil || snap.StaleReason == "" {
+		t.Fatalf("目标版本漂移应标记 stale，实际 %+v", snap)
+	}
+	if _, err := svc2.Resume(); err == nil {
+		t.Fatal("stale 批次不允许 Resume")
+	}
+	// abort 后可正常重新发起
+	if _, err := svc2.Abort(); err != nil {
+		t.Fatalf("stale 批次应可 abort: %v", err)
+	}
+	if _, err := svc2.StartFleet(context.Background(), nil, "3.0.0", "admin", false); err != nil {
+		t.Fatalf("abort 后应可按新版本重发: %v", err)
+	}
+	_, _ = svc2.Abort()
+}
+
+// TestFleetSuspectVersionGate 熔断暂停 → 版本记入可疑；同版本重发需 force。
+func TestFleetSuspectVersionGate(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 2*time.Second, 0, true)
+	for _, id := range []string{"a1", "a2", "a3"} {
+		h.seedAgent(t, id, "1.0.0")
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+	// canary 波唯一主机失败 → 熔断暂停
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s := h.svc.Snapshot()
+		if s != nil && len(s.Waves) >= 1 {
+			for _, e := range s.Waves[0].Hosts {
+				if e.CommandID != "" && e.Status == "pending" {
+					h.fail(context.Background(), e.CommandID, "冒烟失败: bad package")
+				}
+			}
+			if s.State == "paused" {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := h.svc.Snapshot().State; st != "paused" {
+		t.Fatalf("应熔断暂停，实际 %s", st)
+	}
+	if v, _ := h.svc.SuspectInfo(); v != "2.0.0" {
+		t.Fatalf("可疑版本应为 2.0.0，实际 %q", v)
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err == nil ||
+		!strings.Contains(err.Error(), "force") {
+		t.Fatalf("同版本无 force 应被拒，实际 err=%v", err)
+	}
+	if _, err := h.svc.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	// force 重发：放行并清除可疑标记
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", true); err != nil {
+		t.Fatalf("force 重发应放行: %v", err)
+	}
+	if v, _ := h.svc.SuspectInfo(); v != "" {
+		t.Fatalf("force 后可疑版本应清除，实际 %q", v)
+	}
+	_, _ = h.svc.Abort()
+}
+
+// TestFleetGraceWindowOnlineNotDropped 回归：宽限窗内上线的主机不能被
+// "点名"消费掉却永不入波（旧实现 pickOnline 会把它从队列摘走，批次
+// 带病收尾、该主机永远 pending）。
+func TestFleetGraceWindowOnlineNotDropped(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 400*time.Millisecond, 0, false)
+	h.seedAgent(t, "a1", "1.0.0")
+	off := &domain.Agent{ID: "a2", Hostname: "h-a2", OSVersion: "Windows Test", Version: "1.0.0",
+		MachineID: "m-a2", Status: domain.AgentOffline, EnrolledAt: time.Now(), LastSeenAt: time.Now()}
+	if err := h.svc.repos.Agents.Upsert(context.Background(), off); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 后台：a1 拿指令即成功；宽限窗开始 ~80ms 后让 a2 上线
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		flipped := false
+		for time.Now().Before(deadline) {
+			s := h.svc.Snapshot()
+			if s != nil {
+				for _, w := range s.Waves {
+					for _, e := range w.Hosts {
+						if e.CommandID != "" && e.Status == "pending" {
+							h.ups(context.Background(), e.AgentID, "2.0.0")
+						}
+					}
+				}
+			}
+			if !flipped && s != nil && len(s.Waves) >= 1 && s.Waves[0].Hosts[0].Status == "success" {
+				time.Sleep(80 * time.Millisecond) // 进入宽限窗后再上线
+				h.ups(context.Background(), "a2", "1.0.0")
+				flipped = true
+			}
+			if s != nil && (s.State == "done" || s.State == "aborted") {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	final := waitTerminal(t, h.svc)
+	if final.State != "done" {
+		t.Fatalf("应 done，实际 %s", final.State)
+	}
+	for id, e := range final.Hosts {
+		if e.Status != "success" {
+			t.Fatalf("主机 %s 应 success（宽限窗上线的不能被丢），实际 %+v", id, e)
+		}
+	}
+}
+
+// TestFleetSoakDelaysNextWave 波间 soak：成功波收口后必须等满观察窗才开
+// 下一波。
+func TestFleetSoakDelaysNextWave(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 2*time.Second, 300*time.Millisecond, false)
+	for _, id := range []string{"a1", "a2"} {
+		h.seedAgent(t, id, "1.0.0")
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+	// 让波 1（canary a1）成功
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s := h.svc.Snapshot()
+		if s != nil && len(s.Waves) >= 1 {
+			for _, e := range s.Waves[0].Hosts {
+				if e.CommandID != "" && e.Status == "pending" {
+					h.ups(context.Background(), e.AgentID, "2.0.0")
+				}
+			}
+			if s.Waves[0].Hosts[0].Status == "success" {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t0 := time.Now()
+	time.Sleep(120 * time.Millisecond)
+	if n := len(h.svc.Snapshot().Waves); n != 1 {
+		t.Fatalf("soak 窗内不应开新波，实际 %d 波", n)
+	}
+	for time.Now().Before(t0.Add(2 * time.Second)) {
+		if n := len(h.svc.Snapshot().Waves); n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gap := time.Since(t0); gap < 250*time.Millisecond {
+		t.Fatalf("波 2 在 soak 窗内就开了（间隔 %v）", gap)
+	}
+	// 收尾：把波 2 推成功
+	go h.simulateSuccess()
+	final := waitTerminal(t, h.svc)
+	if final.State != "done" {
+		t.Fatalf("应 done，实际 %s", final.State)
+	}
+}
+
+// TestFleetHistoryAfterDone 完成批次写历史（摘要），批次 KV 清空但历史留存。
+func TestFleetHistoryAfterDone(t *testing.T) {
+	h, _ := newFleetHarnessCfg(t, 5, 2*time.Second, 0, true)
+	for _, id := range []string{"a1", "a2"} {
+		h.seedAgent(t, id, "1.0.0")
+	}
+	if _, err := h.svc.StartFleet(context.Background(), nil, "2.0.0", "admin", false); err != nil {
+		t.Fatal(err)
+	}
+	go h.simulateSuccess()
+	final := waitTerminal(t, h.svc)
+	if final.State != "done" {
+		t.Fatalf("应 done，实际 %s", final.State)
+	}
+	items := h.svc.History()
+	if len(items) != 1 {
+		t.Fatalf("历史应有 1 条，实际 %d", len(items))
+	}
+	if items[0].State != "done" || items[0].Target != "2.0.0" || items[0].Total != 2 {
+		t.Fatalf("历史摘要不对: %+v", items[0])
 	}
 }
