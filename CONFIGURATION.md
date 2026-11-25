@@ -27,7 +27,7 @@ app→service 透传，三处缺一 env 就静默失效——两次真实事故�
 | 告警管线 | `DUP_WINDOW` `RETENTION_DAYS` `RETENTION_MAX_MB` `OPEN_ALERT_TTL` | OpenAlertTTL 默认 0=禁用（自动替值班做决定的事必须显式开） |
 | 通知渠道 | `WEBHOOK_URL/SECRET/TIMEOUT/MIN_SEVERITY` `SYSLOG_ADDR` `FEISHU/DINGTALK/SLACK/SMTP_*` `CONSOLE_URL` | MIN_SEVERITY 是统一门槛（默认 high）；IM 渠道另有 dedup/限速内置 |
 | 响应处置闸（默认全关） | `KILL_ENABLED` `QUARANTINE_ENABLED` `DRILL_ENABLED` `UPGRADE_ENABLED` `ISOLATION_ENABLED` | 全部需与探针侧 `HG_AGENT_*_ENABLED` 成对开启（双层开关）；ISOLATION 仅 admin 可发起 |
-| 自升级/部署 | `UPGRADE_FILE/VERSION/WAVE_SIZE/WAVE_TIMEOUT/BATCH_PERSIST` `DEPLOY_PACKAGE/VERSION` | 批次持久化默认开（重启恢复为暂停态） |
+| 自升级/部署 | `UPGRADE_FILE/VERSION/WAVE_SIZE/WAVE_TIMEOUT/WAVE_SOAK/BATCH_PERSIST` `DEPLOY_PACKAGE/VERSION` | 首波固定 1 台 canary；soak 默认 0=关；批次持久化默认开（重启恢复为暂停态）；可疑版本隔离后同版本重发需 force |
 | 失联与简报 | `SENSOR_OFFLINE_ALERTS/SEVERITY` `BRIEFING_PUSH/HOUR` | 简报推送默认关（主动推手机的消息一律显式打开） |
 | 隔离/文件防线 | `LIVEQUERY_ENABLED/FILEREAD/COLLECT` | 只读默认开、文件预览默认关、取证打包默认关（三档暴露面） |
 | MCP 对外 | `MCP_ENABLED` `MCP_TOKEN` | 独立 Bearer Token，默认关 |
