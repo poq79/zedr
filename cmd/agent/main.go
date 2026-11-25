@@ -73,6 +73,7 @@ func main() {
 		flagVersion   = flag.Bool("version", false, "打印版本")
 		flagStatus    = flag.Bool("status", false, "查看本机探针运行状态（服务器/SSH 场景无需打开界面）")
 		flagJSON      = flag.Bool("json", false, "配合 -status：输出机器可读 JSON（脚本/运维平台判断接入状态）")
+		flagWatchdog  = flag.Bool("watchdog", false, "内部用：升级兜底拉起服务（由一次性计划任务调用，非用户入口）")
 		// 接入参数（配合 -install）：写入 exe 同目录 .env 后再装服务。
 		// 服务模式 cwd 是 System32，环境变量无法随身携带，配置落盘是
 		// 静默部署的关键——运维平台一条命令装完即接入。
@@ -99,6 +100,12 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+
+	// -watchdog：由升级时注册的一次性计划任务调用（内部旗子，非用户入口）。
+	// 放在 .env/内存上限之前：它只碰 SCM，不需要探针配置。
+	if *flagWatchdog {
+		os.Exit(runUpgradeWatchdog())
 	}
 
 	// .env 仅用于开发调试；安装成服务后应改为系统环境变量
@@ -246,6 +253,70 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, chan
 	cancel()
 	<-done
 	return false, 0
+}
+
+// runUpgradeWatchdog 由升级时注册的一次性计划任务调用（升级退出后 ~90s）：
+// SCM 恢复预算（3 次）耗尽时兜底拉起服务；服务已在运行则什么都不做。
+// 只碰 SCM、不加载探针配置；日志追加到数据目录 watchdog.log 供事后核对。
+// 成功后自删任务（agent 下次启动也会兜底清理）。
+func runUpgradeWatchdog() int {
+	logf := func(format string, args ...any) {
+		dir := agentDataDir()
+		if dir == "" {
+			return
+		}
+		f, err := os.OpenFile(filepath.Join(dir, "watchdog.log"),
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), fmt.Sprintf(format, args...))
+	}
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		// 与计划任务触发时刻错开：任务在升级退出后 ~90s 跑，此时 SCM
+		// 恢复（5s）通常已把服务拉起来
+		time.Sleep(20 * time.Second)
+		m, err := mgr.Connect()
+		if err != nil {
+			logf("attempt %d: connect SCM failed: %v", attempt, err)
+			continue
+		}
+		s, err := m.OpenService(serviceName)
+		if err != nil {
+			m.Disconnect()
+			logf("attempt %d: open service failed: %v", attempt, err)
+			continue
+		}
+		st, qerr := s.Query()
+		running := qerr == nil && (st.State == svc.Running || st.State == svc.StartPending)
+		if !running {
+			logf("attempt %d: service not running (state=%v err=%v), starting", attempt, st.State, qerr)
+			if err := s.Start(); err != nil {
+				logf("attempt %d: start failed: %v", attempt, err)
+			} else {
+				// 等 30s 验证启动结果
+				deadline := time.Now().Add(30 * time.Second)
+				for time.Now().Before(deadline) {
+					time.Sleep(2 * time.Second)
+					if st2, err2 := s.Query(); err2 == nil && st2.State == svc.Running {
+						running = true
+						break
+					}
+				}
+			}
+		}
+		s.Close()
+		m.Disconnect()
+		if running {
+			logf("service running, watchdog done")
+			agentapp.CleanupUpgradeWatchdogTask(nil) // nil 安全：内部只做 schtasks 调用
+			return 0
+		}
+	}
+	logf("service still not running after 3 attempts, giving up")
+	return 1
 }
 
 func installService() error {

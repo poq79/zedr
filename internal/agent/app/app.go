@@ -150,6 +150,10 @@ func New(version string) (*Agent, error) {
 	// 然后本次启动用的还是旧镜像——由调用方感知版本变化后自行退出，
 	// 让 SCM 重启拿到新版本（见 applyPendingUpgrade 的返回语义）。
 	applyPendingUpgrade(cfg, log)
+	// 升级健康自愈的背景任务：清理上一轮遗留的看门狗任务 + 稳定过窗后
+	// 落定"新版本健康"（删 .old 与启动计数）。见 upgrade_health.go。
+	CleanupUpgradeWatchdogTask(log)
+	go upgradeHealthyLoop(cfg, log)
 
 	store := state.New(500)
 

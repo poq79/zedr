@@ -112,6 +112,16 @@ func (a *Agent) handleSelfUpgrade(ctx context.Context, c model.Command) model.Co
 		return res
 	}
 
+	// 换装前冒烟：hash 只能证明"包没被篡改"，证明不了"包能跑"。冒烟
+	// 失败立即放弃——最坏结果只是没升成，旧版本继续值守。
+	if err := smokeTestUpgradeBinary(newBin, m.Version); err != nil {
+		_ = os.Remove(newBin)
+		res.Status = "failed"
+		res.Result = "新二进制冒烟失败，已放弃换装（仍运行当前版本）: " + err.Error()
+		a.log.Warn("self_upgrade_smoke_failed", "err", err, "command", c.ID)
+		return res
+	}
+
 	p := pendingUpgrade{Target: exe, New: newBin, Version: m.Version, StagedAt: time.Now()}
 	// 标记先于舞步：下面任何一步被杀，重启后的 applyPendingUpgrade 都能续上
 	if err := writePendingUpgrade(a.cfg.Path(upgradePendingName), p); err != nil {
@@ -161,6 +171,12 @@ func (a *Agent) maybeExitForUpgrade() {
 	mode := "foreground"
 	if isSvc, err := svc.IsWindowsService(); err == nil && isSvc {
 		mode = "service"
+		// SCM 恢复预算是 3 次（5s/10s/30s、ResetPeriod 1 天），升级退出
+		// 同样消耗预算：24h 内第 4 次异常终止后 SCM 不再拉起。挂一次性
+		// 计划任务兜底（见 upgrade_health.go 的事故先例注释）。
+		if exe, err := os.Executable(); err == nil {
+			ArmUpgradeWatchdog(exe, a.log)
+		}
 	}
 	a.log.Warn("self_upgrade_exiting", "mode", mode,
 		"hint", "服务模式由 SCM 恢复策略 5s 内拉起新版本；前台模式需手动重启")
@@ -230,14 +246,21 @@ func swapNewOntoTarget(src, dst string) error {
 // applyPendingUpgrade 在 New() 最早期运行：完成（或续上）上次未竟的换装。
 // 状态机覆盖标记文件可能留下的全部中断态；失败只告警不阻断启动——
 // 探针跑旧版本是安全态，因换装问题起不来不是。
+//
+// 换装完成后的"健康确认"是独立状态机（见 upgrade_health.go）：
+// .old 备份在新版本稳定过窗前不删除，连续启动失败会自动回滚。
 func applyPendingUpgrade(cfg *Config, log *slog.Logger) {
-	// 无标记也先清一次上次换装遗留的备份：正常流程里 .old 在旧进程退出后
-	// 才删得掉，能活到这里的 .old 已无人持有
+	// 启动清理：上次换装/自动回滚遗留的中间文件（此刻均非运行镜像，
+	// 可安全删除；删不掉的（瞬时锁）留给下次启动）
 	if exe, err := os.Executable(); err == nil {
-		if err := os.Remove(exe + upgradeOldSuffix); err == nil {
-			log.Info("self_upgrade_old_cleaned", "old", exe+upgradeOldSuffix)
-		}
+		_ = os.Remove(exe + ".incoming")
+		// .bad 只有在"回滚发生后的下一次启动"才无人持有；回滚当次启动
+		// 时它还不存在，所以此刻删除是安全的
+		_ = os.Remove(exe + upgradeBadSuffix)
 	}
+
+	// 无论下面走哪条分支，启动末尾都进入"新版本启动计数/回滚"状态机
+	defer finalizeUpgradeBoot(cfg, log)
 
 	p, ok, err := readPendingUpgrade(cfg.Path(upgradePendingName))
 	if err != nil {
@@ -256,7 +279,7 @@ func applyPendingUpgrade(cfg *Config, log *slog.Logger) {
 		// 进程根本起不来，能走到这里的只有前台手动拉起等边缘场景）
 		if fileExists(p.New) {
 			if err := swapNewOntoTarget(p.New, p.Target); err == nil {
-				_ = os.Remove(p.Target + upgradeOldSuffix)
+				// 保留 .old：新版本尚未过健康窗，回滚源跟着启动计数走
 				_ = os.Remove(cfg.Path(upgradePendingName))
 				log.Info("self_upgrade_applied", "version", p.Version,
 					"note", "续上了被中断的换装")
