@@ -3,7 +3,7 @@ import { useEffect, useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Plus, Copy, Monitor, ArrowUpCircle, Download, Eye, EyeOff } from 'lucide-react';
 import { api } from '../lib/api';
-import { UpgradeAvail, FleetEntry, FleetStatus, UserRow, Host } from '../lib/types';
+import { UpgradeAvail, FleetEntry, FleetStatus, FleetHistoryItem, UserRow, Host } from '../lib/types';
 import { relTime, fmtTime } from '../lib/format';
 import { useError } from '../lib/hooks';
 import { cmpVersion, cn } from '../lib/utils';
@@ -197,18 +197,24 @@ function UpgradeDrawer({ open, onClose, hosts, avail }: {
   const toast = useToast();
   const confirm = useConfirm();
   const [status, setStatus] = useState<FleetStatus | null>(null);
+  const [history, setHistory] = useState<FleetHistoryItem[]>([]);
+  const [force, setForce] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  /* 打开即拉当前批次：进行中/暂停的批次直接进进度视图——服务重启丢进度的
-     诚实边界在这里体现为"批次没了、发起视图重新可用" */
+  /* 打开即拉当前批次与历史：进行中/暂停的批次直接进进度视图；
+     历史是"上一批干了什么/结果如何"，不随新批次发起消失 */
   useEffect(() => {
     if (!open) return;
     setLoaded(false);
+    setForce(false);
     api.get<FleetStatus | null>('/api/v1/upgrade/fleet')
       .then(setStatus)
       .catch(() => setStatus(null))
       .finally(() => setLoaded(true));
+    api.get<{ items: FleetHistoryItem[] }>('/api/v1/upgrade/fleet/history')
+      .then((r) => setHistory(r.items || []))
+      .catch(() => setHistory([]));
   }, [open]);
 
   const active = !!status && (status.state === 'running' || status.state === 'paused');
@@ -221,18 +227,25 @@ function UpgradeDrawer({ open, onClose, hosts, avail }: {
     return () => clearInterval(t);
   }, [open, active]);
 
+  const waveSize = avail?.wave_size && avail.wave_size > 0 ? avail.wave_size : 10;
+  const suspect = !!avail?.suspect_version && !!avail?.version &&
+    avail.suspect_version === avail.version;
+  const stale = !!status?.stale_reason;
+
   const start = async () => {
     if (!avail) return;
+    if (suspect && !force) { toast('该版本此前升级失败，需先勾选"仍然发起"', 'err'); return; }
     const ok = await confirm({
       title: `批量升级全部终端到 v${avail.version}？`,
-      message: `共 ${hosts.length} 台终端参与。服务端按波次分批推进（默认每波 10 台在线主机），任一波失败率过半会自动暂停等人工放行。升级会让探针退出重启（服务模式数秒拉起新版本）；已是目标版本 / Linux / 离线终端自动跳过并在报告注明。`,
+      message: `共 ${hosts.length} 台终端参与。服务端按波次分批推进（首波 1 台 canary，之后每波至多 ${waveSize} 台在线主机），任一波失败率过半会自动暂停等人工放行。升级会让探针退出重启（服务模式数秒拉起新版本）；已是目标版本 / Linux / 离线终端自动跳过并在报告注明。`,
       okText: '发起升级',
     });
     if (!ok) return;
     setBusy(true);
     try {
-      setStatus(await api.post<FleetStatus>('/api/v1/upgrade/fleet', {}));
+      setStatus(await api.post<FleetStatus>('/api/v1/upgrade/fleet', { force }));
       toast('批量升级已发起，按波次推进');
+      setForce(false);
     } catch (e) { toast((e as Error).message, 'err'); }
     finally { setBusy(false); }
   };
@@ -257,14 +270,19 @@ function UpgradeDrawer({ open, onClose, hosts, avail }: {
   const entryRow = (e: FleetEntry) => (
     <div key={e.agent_id} className="flex items-center gap-2 py-1 text-[12.5px]">
       <Badge tone={FLEET_ENTRY_TONE[e.status] || 'neutral'}>{FLEET_ENTRY_LABEL[e.status] || e.status}</Badge>
-      <span className="font-mono text-xs text-muted-foreground">{e.agent_id}</span>
+      <span className="text-muted-foreground">{e.hostname || <span className="font-mono text-xs">{e.agent_id}</span>}</span>
       {e.detail && <span className="min-w-0 flex-1 truncate text-[11.5px] text-faint" title={e.detail}>{e.detail}</span>}
     </div>
   );
 
+  const summaryText = (s: Record<string, number>) => Object.entries(s)
+    .filter(([, n]) => n > 0)
+    .map(([k, n]) => `${FLEET_ENTRY_LABEL[k] || k} ${n}`)
+    .join(' / ');
+
   return (
     <Drawer open={open} onClose={onClose} title="批量升级探针"
-      sub={`目标版本 v${avail?.version || '?'} · 波次推进，失败率过半自动暂停`} width={720}>
+      sub={`目标版本 v${avail?.version || '?'} · 首波 1 台 canary，失败率过半自动暂停`} width={720}>
       {!loaded ? (
         <SkeletonRows rows={4} />
       ) : active && status ? (
@@ -275,11 +293,16 @@ function UpgradeDrawer({ open, onClose, hosts, avail }: {
             </Badge>
             <span className="text-xs text-faint">目标 v{status.target_version} · {status.created_by} 发起于 {fmtTime(status.created_at)}</span>
             <div className="flex-1" />
-            {status.state === 'paused' && (
+            {status.state === 'paused' && !stale && (
               <Button size="sm" onClick={() => act('resume')} disabled={busy}>恢复推进</Button>
             )}
             <Button size="sm" variant="ghost" onClick={() => act('abort')} disabled={busy}>中止批次</Button>
           </div>
+          {stale && (
+            <div className="rounded-md border border-warn/30 bg-warn-soft px-3 py-2 text-[12.5px] text-warn">
+              {status.stale_reason}（该批次已失效，请中止后按当前物料重新发起）
+            </div>
+          )}
           <div className="flex flex-wrap gap-1.5">
             {Object.entries(status.summary).filter(([, n]) => n > 0).map(([k, n]) => (
               <Badge key={k} tone={FLEET_ENTRY_TONE[k] || 'neutral'}>
@@ -308,18 +331,45 @@ function UpgradeDrawer({ open, onClose, hosts, avail }: {
           <p className="m-0 text-[13px] leading-relaxed text-muted-foreground">
             把全部终端升级到服务端配置的版本 <b className="text-foreground">v{avail?.version || '-'}</b>
             （{(Number(avail?.size || 0) / 1048576).toFixed(1)} MB）。
-            服务端按<b className="text-foreground">波次</b>分批推进：每波只向在线主机下发升级指令，这一波全部落定（版本翻转或回执）才开下一波；任一波失败率过半自动暂停，冻结现场等人工放行——把"可能出问题"的爆炸半径限制在一小批终端里。
+            服务端按<b className="text-foreground">波次</b>分批推进：首波只发 1 台（canary），之后每波至多 {waveSize} 台在线主机，这一波全部落定（版本翻转或回执）才开下一波；任一波失败率过半自动暂停，冻结现场等人工放行——把"可能出问题"的爆炸半径限制在一小批终端里。
           </p>
+          {suspect && (
+            <div className="rounded-md border border-warn/30 bg-warn-soft px-3 py-2.5 text-[12.5px] text-warn">
+              该版本此前升级失败已被隔离：{avail?.suspect_reason || '原因未知'}。
+              <label className="mt-2 flex cursor-pointer items-center gap-2 text-[12px]">
+                <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
+                我知道它失败过，仍然发起（force）
+              </label>
+            </div>
+          )}
           <ul className="m-0 list-none space-y-1.5 p-0 text-[12.5px] text-faint">
             <li>· 已是目标版本 / 版本更新 / Linux 探针 / 离线终端自动跳过并在报告注明；</li>
             <li>· 升级让探针进程退出重启：服务模式由 SCM 数秒拉起新版本，前台模式需手动重启；</li>
-            <li>· 批次进度在服务端内存：服务重启丢进度（已下发指令照常执行），指令历史可查。</li>
+            <li>· 探针侧换装前会冒烟验证新二进制，连续启动失败会自动回滚上一版本；</li>
+            <li>· 批次进度每波落盘：服务重启后恢复为暂停态，人工确认后继续。</li>
           </ul>
           <div>
             <Button variant="primary" onClick={start} disabled={busy || hosts.length === 0}>
               <ArrowUpCircle size={14} /> 对 {hosts.length} 台终端发起升级
             </Button>
           </div>
+          {history.length > 0 && (
+            <Card className="px-3.5 py-3">
+              <CardTitle className="mb-1.5 text-[13px]">最近批次</CardTitle>
+              {history.map((h) => (
+                <div key={h.id} className="flex flex-wrap items-center gap-2 py-1 text-[12px]">
+                  <Badge tone={FLEET_ENTRY_TONE[h.state] || 'neutral'}>
+                    {h.state === 'done' ? '完成' : h.state === 'aborted' ? '已中止' : h.state}
+                  </Badge>
+                  <span className="text-muted-foreground">v{h.target_version}</span>
+                  <span className="text-faint">{h.created_by} · {fmtTime(h.created_at)}</span>
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-faint" title={summaryText(h.summary)}>
+                    {summaryText(h.summary)}
+                  </span>
+                </div>
+              ))}
+            </Card>
+          )}
         </div>
       )}
     </Drawer>

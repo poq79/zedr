@@ -680,14 +680,27 @@ export interface LivePeers {
   truncated?: boolean;
 }
 
-/* ================= 探针自升级（单机指令 + 批量编排，2026-11-19） ================= */
+/* ================= 探针自升级（单机指令 + 批量编排，2026-11-19；11-25 增强） ================= */
 
-/** GET /api/v1/upgrade/available —— 服务端升级物料元信息；enabled=false 时前端静默隐藏升级入口 */
-export interface UpgradeAvail { enabled: boolean; version: string; size: number }
+/** GET /api/v1/upgrade/available —— 服务端升级物料元信息；enabled=false 时前端静默隐藏升级入口。
+    11-25 起附带波次真实参数与可疑版本（前端文案与 force 勾选取自这里）。 */
+export interface UpgradeAvail {
+  enabled: boolean;
+  version: string;
+  size: number;
+  wave_size?: number;
+  wave_timeout_sec?: number;
+  wave_soak_sec?: number;
+  /** 该版本此前升级失败被隔离：再次发起需显式 force */
+  suspect_version?: string;
+  suspect_reason?: string;
+}
 
 /** 批量批次里的单主机结局：pending=在途（含排队），其余为终态 */
 export interface FleetEntry {
   agent_id: string;
+  /** 发起时快照的主机名（运维报表不用查 ID 映射） */
+  hostname?: string;
   status: 'pending' | 'success' | 'already_latest' | 'failed' | 'timed_out'
     | 'skipped_offline' | 'skipped_linux' | 'skipped_newer' | string;
   command_id?: string;
@@ -706,4 +719,18 @@ export interface FleetStatus {
   waves: { index: number; hosts: FleetEntry[] }[];
   summary: Record<string, number>;
   hosts: Record<string, FleetEntry>;
+  /** 非空=恢复的批次与当前物料不一致（目标版本漂移），需 abort 重发 */
+  stale_reason?: string;
+}
+
+/** GET /api/v1/upgrade/fleet/history —— 最近完成的批次摘要（新→旧，最多 10 条） */
+export interface FleetHistoryItem {
+  id: string;
+  target_version: string;
+  state: string;
+  created_by: string;
+  created_at: string;
+  finished_at: string;
+  total: number;
+  summary: Record<string, number>;
 }
