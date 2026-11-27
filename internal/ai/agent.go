@@ -13,7 +13,10 @@ package ai
 // 白名单校验、参数大小限制、执行超时、结果截断全部在我们的循环里做。
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -47,6 +50,11 @@ type AgentStep struct {
 	// 旧版 JSON 输出字节级不变（前端轨迹渲染向后兼容）。
 	InjectionHit  bool   `json:"injection_hit,omitempty"`
 	InjectionNote string `json:"injection_note,omitempty"`
+	// Skipped/SkipReason：循环治理拒绝执行本次调用（重复指纹/调用预算耗尽）。
+	// 仍会回喂一条说明，保证每个 tool_call id 都有对应的 tool 消息——
+	// 否则下一次请求会因协议缺消息而失败。
+	Skipped    bool   `json:"skipped,omitempty"`
+	SkipReason string `json:"skip_reason,omitempty"`
 }
 
 // AgentReport 是 Agent 调查的最终报告（结构对齐 Investigation，便于界面复用）。
@@ -63,12 +71,21 @@ type AgentReport struct {
 
 	Grounded bool `json:"grounded"`
 	Uncited  int  `json:"uncited"`
+	// InvalidCitations/RejectedCitations：模型编造、被引擎剔除的引用。
+	// 非空说明模型试图“引用不存在的证据”——这是质量信号，不能静默吞掉。
+	InvalidCitations  int      `json:"invalid_citations,omitempty"`
+	RejectedCitations []string `json:"rejected_citations,omitempty"`
 
-	Model          string `json:"model"`
-	Engine         string `json:"engine"`
-	LatencyMs      int64  `json:"latency_ms"`
-	Degraded       bool   `json:"degraded"`
-	DegradedReason string `json:"degraded_reason,omitempty"`
+	Model      string `json:"model"`
+	Engine     string `json:"engine"`
+	LatencyMs  int64  `json:"latency_ms"`
+	TokensUsed int    `json:"tokens_used,omitempty"`
+	// TerminationReason 是循环的退出原因（model_text / max_steps / max_calls /
+	// duplicate_loop / model_error / budget / no_model）。只靠 steps_limit_reached
+	// 无法区分“步数用完”和“模型自己收尾”，也就无法定位 harness 退化。
+	TerminationReason string `json:"termination_reason,omitempty"`
+	Degraded          bool   `json:"degraded"`
+	DegradedReason    string `json:"degraded_reason,omitempty"`
 }
 
 const (
@@ -78,6 +95,13 @@ const (
 	agentToolArgsCap      = 2000
 	agentToolTimeout      = 10 * time.Second
 	agentToolPreviewBytes = 300
+
+	// 重复工具调用治理（2026-11 时效核实：arXiv 2603.05344 的两级
+	// doom-loop 检测）。只对“完全相同的工具+参数”计数：模型换个参数
+	// 重查同一工具是正常调查行为，不能误伤。
+	agentDupWindow = 20
+	agentDupWarnAt = 3 // 第 3 次：警告 + 跳过本次执行
+	agentDupForce  = 4 // 警告后仍重复：强制收尾
 )
 
 // agentBudget 返回当前生效的循环预算（cfg 可经配置中心热更新；
@@ -124,7 +148,7 @@ func (e *Engine) AgentAvailable() bool {
 
 // AgentInvestigate 执行一次 Agent 调查循环。
 // 模型不可用、预算耗尽或循环失败时返回 Degraded 报告（Findings 为空），
-// 由服务层回退到确定性五步调查——绝不把错误抛给分析师。
+// 由服务层回退到确定性六步调查——绝不把错误抛给分析师。
 func (e *Engine) AgentInvestigate(ctx context.Context, brief string, tools []AgentTool, ex ToolExecutor) *AgentReport {
 	start := time.Now()
 	rep := &AgentReport{Engine: "llm", Steps: []AgentStep{}}
@@ -139,6 +163,8 @@ func (e *Engine) AgentInvestigate(ctx context.Context, brief string, tools []Age
 	}
 
 	out := e.runToolLoop(ctx, agentSystemPrompt()+"\n\n"+agentContract(), promptBrief, nil, tools, ex)
+	rep.TokensUsed = out.tokens
+	rep.TerminationReason = out.reason
 	if out.errReason != "" {
 		return degradedAgent(rep, start, out.errReason)
 	}
@@ -177,7 +203,15 @@ func (e *Engine) AgentInvestigate(ctx context.Context, brief string, tools []Age
 	}
 	rep.Findings = parsed.Findings
 	rep.Actions = parsed.Actions
-	// 护栏：引用统计（无引用结论计入 Uncited）+ 处置建议一律需要人工确认
+
+	// 护栏：引用硬校验。Triage 用 E1..En 白名单校验，Agent 的引用来自
+	// 工具结果（告警 ID/哈希/IOC），没有现成 ID 表；这里用“引用必须能在
+	// 初始简报或成功工具结果原文中找到”做存在性校验。它不证明引用支持
+	// 结论（那需要语义核对），但能拦住模型编造 ID 这一最常见形态。
+	corpus := append([]string{promptBrief}, out.evidence...)
+	rep.Findings, rep.RejectedCitations = validateAgentCitations(rep.Findings, corpus)
+	rep.InvalidCitations = len(rep.RejectedCitations)
+
 	uncited := 0
 	for i := range rep.Findings {
 		if len(rep.Findings[i].Citations) == 0 {
@@ -193,16 +227,80 @@ func (e *Engine) AgentInvestigate(ctx context.Context, brief string, tools []Age
 	return rep
 }
 
-// execTool 执行一次白名单工具调用：未知工具/参数超限/超时都在这里兜住。
-func (e *Engine) execTool(ctx context.Context, index map[string]AgentTool, ex ToolExecutor, tc ToolCall, toolTimeout time.Duration) (result, errStr string) {
+// validateAgentCitations 剔除“在简报和工具结果里都不存在”的引用。
+// 返回清洗后的 findings 与被剔除的引用清单（后者是质量信号，不能静默吞）。
+func validateAgentCitations(findings []Reason, corpus []string) ([]Reason, []string) {
+	joined := strings.ToLower(strings.Join(corpus, "\n"))
+	seenRejected := map[string]bool{}
+	var rejected []string
+	out := make([]Reason, 0, len(findings))
+	for _, f := range findings {
+		kept := f.Citations[:0]
+		for _, c := range f.Citations {
+			cc := strings.TrimSpace(c)
+			if cc == "" {
+				continue
+			}
+			probe := strings.ToLower(cc)
+			// IOC 前缀是提示词里的引用形态，校验时去掉前缀看实际值。
+			if strings.HasPrefix(probe, "ioc:") {
+				probe = strings.TrimSpace(strings.TrimPrefix(probe, "ioc:"))
+			}
+			valid := false
+			if isEvidenceID(cc) {
+				// E1..En 是简报里的证据编号；必须真的在简报文本里出现。
+				valid = strings.Contains(joined, strings.ToLower(cc))
+			} else if len(probe) >= 4 {
+				// 告警 ID/哈希前缀/主机标识：长度门槛避免把单字符
+				// 当成“在工具结果里出现过”。
+				valid = strings.Contains(joined, probe)
+			}
+			if valid {
+				kept = append(kept, cc)
+			} else if !seenRejected[cc] {
+				seenRejected[cc] = true
+				rejected = append(rejected, cc)
+			}
+		}
+		f.Citations = kept
+		out = append(out, f)
+	}
+	return out, rejected
+}
+
+// isEvidenceID 匹配 E1/E12 形态（简报里的证据编号）。
+func isEvidenceID(s string) bool {
+	if len(s) < 2 || (s[0] != 'E' && s[0] != 'e') {
+		return false
+	}
+	for _, r := range s[1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validateToolCall 是白名单/参数闸：未知工具、参数超限、非法 JSON 都在
+// 执行前拒绝。抽出来是为了让重复指纹检测只统计“本来可以执行”的调用——
+// 模型反复发一个未知工具，应该回“未知工具”，而不是被当成重复调用跳过。
+func validateToolCall(tc ToolCall, index map[string]AgentTool) string {
 	if _, ok := index[tc.Name]; !ok {
-		return "", fmt.Sprintf("未知工具 %q（可用工具见系统提示）", tc.Name)
+		return fmt.Sprintf("未知工具 %q（可用工具见系统提示）", tc.Name)
 	}
 	if len(tc.Arguments) > agentToolArgsCap {
-		return "", "参数过长（上限 2000 字节）"
+		return "参数过长（上限 2000 字节）"
 	}
 	if !json.Valid([]byte(tc.Arguments)) {
-		return "", "参数不是合法 JSON"
+		return "参数不是合法 JSON"
+	}
+	return ""
+}
+
+// execTool 执行一次白名单工具调用：未知工具/参数超限/超时都在这里兜住。
+func (e *Engine) execTool(ctx context.Context, index map[string]AgentTool, ex ToolExecutor, tc ToolCall, toolTimeout time.Duration) (result, errStr string) {
+	if errStr := validateToolCall(tc, index); errStr != "" {
+		return "", errStr
 	}
 	cctx, cancel := context.WithTimeout(ctx, toolTimeout)
 	defer cancel()
@@ -223,6 +321,135 @@ func trimToolResult(s string) string {
 	head := agentToolResultCap - 1000
 	tail := 1000
 	return s[:head] + fmt.Sprintf("\n…[已截断 %d 字节]…\n", len(s)-head-tail) + s[len(s)-tail:]
+}
+
+// toolExecState 是一次 Agent 运行内跨步共享的执行状态：
+//   - 指纹窗口：识别模型卡在同一个调用上；
+//   - evidence：成功工具结果的原文，最终引用校验的语料。
+type toolExecState struct {
+	fpWindow  []string
+	fpCounts  map[string]int
+	fpWarned  map[string]bool
+	evidence  []string
+	duplicate int64
+}
+
+func newToolExecState() *toolExecState {
+	return &toolExecState{
+		fpCounts: map[string]int{},
+		fpWarned: map[string]bool{},
+	}
+}
+
+// observe 把一次指纹放进滑动窗口并返回当前计数。
+// 窗口只保留最近 agentDupWindow 次调用：更早的重复不应无限期影响判断。
+func (st *toolExecState) observe(fp string) (count int, firstWarn bool) {
+	st.fpWindow = append(st.fpWindow, fp)
+	st.fpCounts[fp]++
+	if len(st.fpWindow) > agentDupWindow {
+		old := st.fpWindow[0]
+		st.fpWindow = st.fpWindow[1:]
+		if st.fpCounts[old] > 1 {
+			st.fpCounts[old]--
+		} else {
+			delete(st.fpCounts, old)
+		}
+	}
+	count = st.fpCounts[fp]
+	if count >= agentDupWarnAt && !st.fpWarned[fp] {
+		st.fpWarned[fp] = true
+		return count, true
+	}
+	return count, false
+}
+
+// toolFingerprint 是 (工具名 + 规范化参数) 的短哈希。
+// 参数先 json.Compact：模型偶尔只改空白/换行，字节不同但语义相同。
+func toolFingerprint(tc ToolCall) string {
+	args := tc.Arguments
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(tc.Arguments)); err == nil {
+		args = buf.String()
+	}
+	sum := sha256.Sum256([]byte(tc.Name + "\x00" + args))
+	return hex.EncodeToString(sum[:8])
+}
+
+// toolExecOutcome 是一次工具调用的结果。Fed 是回喂模型的内容（截断+注入扫描后）。
+// FinalReason 非空表示循环应立即让模型收尾（重复失控/调用预算耗尽）。
+type toolExecOutcome struct {
+	Step        AgentStep
+	Fed         string
+	FinalReason string
+}
+
+// executeToolCall 是调查与对话共用的执行内核：白名单校验、重复指纹、
+// 调用预算、超时、延迟、截断、注入扫描全部在这一个函数里。
+//
+// 两条循环（runToolLoop / AgentChatStream）此前各自复制了这套逻辑，
+// 任何一处漏改都会造成安全语义漂移；统一到这里后，流式只负责发事件。
+func (e *Engine) executeToolCall(ctx context.Context, step, attempt int, tc ToolCall, index map[string]AgentTool, ex ToolExecutor, toolTimeout time.Duration, st *toolExecState, maxCalls int) toolExecOutcome {
+	rec := AgentStep{Step: step, Tool: tc.Name, Args: truncate(tc.Arguments, agentToolArgsCap)}
+
+	// 白名单/参数错误不参与重复计数：它们本来就不会执行。
+	if errStr := validateToolCall(tc, index); errStr != "" {
+		rec.Err = errStr
+		return toolExecOutcome{
+			Step: rec,
+			Fed:  "工具错误：" + errStr + "（可以换一种方式继续，或基于已有信息回答）",
+		}
+	}
+
+	if attempt > maxCalls {
+		rec.Skipped = true
+		rec.SkipReason = fmt.Sprintf("工具调用预算已用尽（上限 %d）", maxCalls)
+		return toolExecOutcome{
+			Step:        rec,
+			Fed:         "工具未执行：" + rec.SkipReason + "。请基于已有信息输出最终结论。",
+			FinalReason: "max_calls",
+		}
+	}
+
+	fp := toolFingerprint(tc)
+	count, firstWarn := st.observe(fp)
+	if count >= agentDupForce {
+		st.duplicate++
+		rec.Skipped = true
+		rec.SkipReason = "相同工具与参数重复调用，已强制收尾"
+		return toolExecOutcome{
+			Step:        rec,
+			Fed:         "工具未执行：" + rec.SkipReason + "。请立即基于已有结果输出最终结论。",
+			FinalReason: "duplicate_loop",
+		}
+	}
+	if firstWarn {
+		st.duplicate++
+		rec.Skipped = true
+		rec.SkipReason = fmt.Sprintf("相同工具与参数已调用 %d 次，本次跳过", count)
+		return toolExecOutcome{
+			Step: rec,
+			Fed:  "工具未执行：" + rec.SkipReason + "。请换一种方法，或基于已有信息收尾。",
+		}
+	}
+
+	start := time.Now()
+	result, errStr := e.execTool(ctx, index, ex, tc, toolTimeout)
+	rec.LatencyMs = time.Since(start).Milliseconds()
+	rec.ResultBytes = len(result)
+	rec.Err = errStr
+	rec.ResultPreview = truncate(result, agentToolPreviewBytes)
+	content := result
+	if errStr != "" {
+		content = "工具错误：" + errStr + "（可以换一种方式继续，或基于已有信息回答）"
+	} else {
+		// 只把成功结果纳入引用校验语料：错误文本不是证据。
+		st.evidence = append(st.evidence, result)
+	}
+	fed := guardToolResult(&rec, trimToolResult(content))
+	if rec.InjectionHit {
+		e.stInjHits++
+	}
+	return toolExecOutcome{Step: rec, Fed: fed}
 }
 
 func degradedAgent(rep *AgentReport, start time.Time, reason string) *AgentReport {
@@ -277,6 +504,8 @@ type ChatReport struct {
 	Model             string      `json:"model"`
 	Engine            string      `json:"engine"`
 	LatencyMs         int64       `json:"latency_ms"`
+	TokensUsed        int         `json:"tokens_used,omitempty"`
+	TerminationReason string      `json:"termination_reason,omitempty"`
 	Degraded          bool        `json:"degraded"`
 	DegradedReason    string      `json:"degraded_reason,omitempty"`
 	// Followups 是回答后的建议追问（确定性生成，零 token）——
@@ -291,24 +520,41 @@ type loopOutcome struct {
 	toolCalls int
 	limit     bool
 	model     string
-	errReason string // 非空 = 降级原因
+	reason    string // 终止原因（见 AgentReport.TerminationReason）
+	tokens    int
+	evidence  []string // 成功工具结果原文：引用校验语料
+	errReason string   // 非空 = 降级原因
 }
 
 // runToolLoop 是调查与对话共用的编排循环：模型提议 → 白名单执行 → 结果回喂，
 // 直到模型给出纯文本、或用尽步数后强制收尾（tool_choice:none）。
-func (e *Engine) runToolLoop(ctx context.Context, sys, user string, history []AgentMessage, tools []AgentTool, ex ToolExecutor) loopOutcome {
-	out := loopOutcome{}
+func (e *Engine) runToolLoop(ctx context.Context, sys, user string, history []AgentMessage, tools []AgentTool, ex ToolExecutor) (out loopOutcome) {
+	st := newToolExecState()
+	// 只记一次运行；reason 在每个出口显式赋值，未赋值时按 error 归因，
+	// 避免仪表盘出现空字符串桶。evidence 必须在 defer 里回填：
+	// 引用校验要用它，而成功结果是在循环中途追加到 st 的。
+	defer func() {
+		out.evidence = st.evidence
+		if out.reason == "" {
+			out.reason = "error"
+		}
+		e.agentDone(out.reason, st.duplicate)
+	}()
+
 	be := e.backend(SlotInvestigate)
 	if be == nil {
+		out.reason = "no_model"
 		out.errReason = "未配置外部模型"
 		return out
 	}
 	ob, ok := be.(*OpenAICompatible)
 	if !ok {
+		out.reason = "no_model"
 		out.errReason = "当前后端不支持工具调用"
 		return out
 	}
 	if e.budgetLeft() <= 0 {
+		out.reason = "budget"
 		out.errReason = "本小时 token 预算已用尽"
 		return out
 	}
@@ -324,46 +570,57 @@ func (e *Engine) runToolLoop(ctx context.Context, sys, user string, history []Ag
 	}
 
 	maxSteps, maxCalls, toolTimeout := e.agentBudget()
+	forceFinal, forceReason := false, ""
 	for step := 1; step <= maxSteps; step++ {
-		forceText := step == maxSteps || out.toolCalls >= maxCalls
+		forceText := step == maxSteps || out.toolCalls >= maxCalls || forceFinal
+		stepReason := ""
+		switch {
+		case forceFinal:
+			stepReason = forceReason
+		case out.toolCalls >= maxCalls:
+			stepReason = "max_calls"
+		case step == maxSteps:
+			stepReason = "max_steps"
+		}
+
 		reply, err := ob.AgentChat(ctx, msgs, tools, forceText)
 		if err != nil {
+			out.reason = "model_error"
 			out.errReason = "模型调用失败：" + err.Error()
 			return out
 		}
+		out.tokens += reply.TotalTokens
 		e.AddTokens(reply.TotalTokens)
 		if len(reply.ToolCalls) == 0 {
 			out.final = reply.Content
 			out.limit = forceText
+			if forceText {
+				out.reason = stepReason
+			} else {
+				out.reason = "model_text"
+			}
 			return out
 		}
 		if forceText {
+			// 已经给了“只准写结论”的指令，模型仍请求工具：保留其正文
+			// （可能为空）并按触顶/重复归因，绝不把空报告当成成功。
 			out.limit = true
 			out.final = reply.Content
+			out.reason = stepReason
 			return out
 		}
 		msgs = append(msgs, AgentMessage{Role: "assistant", Content: sanitizeDSML(reply.Content), ToolCalls: reply.ToolCalls})
 		for _, tc := range reply.ToolCalls {
 			out.toolCalls++
-			rec := AgentStep{Step: step, Tool: tc.Name, Args: truncate(tc.Arguments, agentToolArgsCap)}
-			result, errStr := e.execTool(ctx, toolIndex, ex, tc, toolTimeout)
-			rec.ResultBytes = len(result)
-			rec.Err = errStr
-			rec.ResultPreview = truncate(result, agentToolPreviewBytes)
-			content := result
-			if errStr != "" {
-				content = "工具错误：" + errStr + "（可以换一种方式继续，或基于已有信息回答）"
+			res := e.executeToolCall(ctx, step, out.toolCalls, tc, toolIndex, ex, toolTimeout, st, maxCalls)
+			out.steps = append(out.steps, res.Step)
+			msgs = append(msgs, AgentMessage{Role: "tool", ToolCallID: tc.ID, Content: res.Fed})
+			if res.FinalReason != "" {
+				forceFinal, forceReason = true, res.FinalReason
 			}
-			// 工具结果注入防线：喂什么扫什么（先截断后扫描），命中则加声明头
-			// + 步骤打标，数据本体不动（toolguard.go，纵深防御之一层）
-			fed := guardToolResult(&rec, trimToolResult(content))
-			if rec.InjectionHit {
-				e.stInjHits++
-			}
-			out.steps = append(out.steps, rec)
-			msgs = append(msgs, AgentMessage{Role: "tool", ToolCallID: tc.ID, Content: fed})
 		}
 	}
+	out.reason = "max_steps"
 	out.errReason = "模型在步数上限内未给出回答"
 	return out
 }
@@ -396,6 +653,8 @@ func (e *Engine) AgentChat(ctx context.Context, question string, history []ChatT
 	}
 
 	out := e.runToolLoop(ctx, chatSystemPrompt()+"\n\n"+chatContract(), promptQ, hist, tools, ex)
+	rep.TokensUsed = out.tokens
+	rep.TerminationReason = out.reason
 	if out.errReason != "" {
 		rep.Degraded = true
 		rep.DegradedReason = out.errReason
@@ -462,6 +721,8 @@ type ChatStreamEvent struct {
 	ResultPreview string      `json:"result_preview,omitempty"`
 	ResultBytes   int         `json:"result_bytes,omitempty"`
 	Err           string      `json:"err,omitempty"`
+	Skipped       bool        `json:"skipped,omitempty"`
+	SkipReason    string      `json:"skip_reason,omitempty"`
 	Report        *ChatReport `json:"report,omitempty"`
 }
 
@@ -514,7 +775,15 @@ func followUpsFor(steps []AgentStep) []string {
 func (e *Engine) AgentChatStream(ctx context.Context, question string, history []ChatTurn, tools []AgentTool, ex ToolExecutor, emit func(ChatStreamEvent)) *ChatReport {
 	start := time.Now()
 	rep := &ChatReport{Engine: "llm", Steps: []AgentStep{}}
-	fatal := func(reason string) *ChatReport {
+	st := newToolExecState()
+	defer func() {
+		if rep.TerminationReason == "" {
+			rep.TerminationReason = "error"
+		}
+		e.agentDone(rep.TerminationReason, st.duplicate)
+	}()
+	fatal := func(code, reason string) *ChatReport {
+		rep.TerminationReason = code
 		rep.Degraded = true
 		rep.DegradedReason = reason
 		rep.LatencyMs = time.Since(start).Milliseconds()
@@ -524,14 +793,14 @@ func (e *Engine) AgentChatStream(ctx context.Context, question string, history [
 
 	be := e.backend(SlotInvestigate)
 	if be == nil {
-		return fatal("未配置外部模型")
+		return fatal("no_model", "未配置外部模型")
 	}
 	ob, ok := be.(*OpenAICompatible)
 	if !ok {
-		return fatal("当前后端不支持对话")
+		return fatal("no_model", "当前后端不支持对话")
 	}
 	if e.budgetLeft() <= 0 {
-		return fatal("本小时 token 预算已用尽")
+		return fatal("budget", "本小时 token 预算已用尽")
 	}
 
 	// 提问按不可信内容扫描（与 AgentChat 同源）
@@ -572,8 +841,18 @@ func (e *Engine) AgentChatStream(ctx context.Context, question string, history [
 	// 用全轮净化文本兜底——宁可给可用过程内容，不留空报告
 	var allBuf strings.Builder
 	maxSteps, maxCalls, toolTimeout := e.agentBudget()
+	forceFinal, forceReason := false, ""
 	for step := 1; step <= maxSteps; step++ {
-		forceText := step == maxSteps || rep.ToolCalls >= maxCalls
+		forceText := step == maxSteps || rep.ToolCalls >= maxCalls || forceFinal
+		stepReason := ""
+		switch {
+		case forceFinal:
+			stepReason = forceReason
+		case rep.ToolCalls >= maxCalls:
+			stepReason = "max_calls"
+		case step == maxSteps:
+			stepReason = "max_steps"
+		}
 		sink := &ChatStreamSink{
 			OnDelta: func(text string) {
 				answer += text
@@ -591,15 +870,17 @@ func (e *Engine) AgentChatStream(ctx context.Context, question string, history [
 				// 停止不应丢掉已经打出来的字），如实标注截断
 				if strings.TrimSpace(answer) != "" {
 					rep.Model = ob.Name()
+					rep.TerminationReason = "canceled"
 					rep.Answer = strings.TrimSpace(answer) + "\n\n（已停止生成，以上为部分内容）"
 					rep.LatencyMs = time.Since(start).Milliseconds()
 					emit(ChatStreamEvent{Type: "done", Report: rep})
 					return rep
 				}
-				return fatal("已停止生成")
+				return fatal("canceled", "已停止生成")
 			}
-			return fatal("模型调用失败：" + err.Error())
+			return fatal("model_error", "模型调用失败："+err.Error())
 		}
+		rep.TokensUsed += reply.TotalTokens
 		e.AddTokens(reply.TotalTokens)
 		// DSML 恢复优先于丢弃：模型偶发把工具调用意图以标记文本写进
 		// content（tool_calls 通道可能同时有/没有）——能解析就恢复成
@@ -614,34 +895,38 @@ func (e *Engine) AgentChatStream(ctx context.Context, question string, history [
 		if len(reply.ToolCalls) == 0 || forceText {
 			rep.Model = ob.Name()
 			rep.StepsLimitReached = forceText && len(reply.ToolCalls) > 0
+			if forceText {
+				rep.TerminationReason = stepReason
+			} else {
+				rep.TerminationReason = "model_text"
+			}
 			break
 		}
 		msgs = append(msgs, AgentMessage{Role: "assistant", Content: sanitizeDSML(reply.Content), ToolCalls: reply.ToolCalls})
 		for _, tc := range reply.ToolCalls {
 			rep.ToolCalls++
 			emit(ChatStreamEvent{Type: "tool_start", Step: step, Tool: tc.Name, Args: truncate(tc.Arguments, agentToolArgsCap)})
-			result, errStr := e.execTool(ctx, toolIndex, ex, tc, toolTimeout)
-			rec := AgentStep{Step: step, Tool: tc.Name, Args: truncate(tc.Arguments, agentToolArgsCap),
-				ResultBytes: len(result), Err: errStr, ResultPreview: truncate(result, agentToolPreviewBytes)}
-			content := result
-			if errStr != "" {
-				content = "工具错误：" + errStr + "（可以换一种方式继续，或基于已有信息回答）"
-			}
-			// 与 runToolLoop 同一条注入防线：先截断后扫描，命中只加声明头
-			// + 步骤打标（toolguard.go）
-			fed := guardToolResult(&rec, trimToolResult(content))
-			if rec.InjectionHit {
-				e.stInjHits++
-			}
+			res := e.executeToolCall(ctx, step, rep.ToolCalls, tc, toolIndex, ex, toolTimeout, st, maxCalls)
+			rec := res.Step
 			rep.Steps = append(rep.Steps, rec)
 			emit(ChatStreamEvent{Type: "tool_end", Step: step, Tool: tc.Name,
-				ResultPreview: rec.ResultPreview, ResultBytes: rec.ResultBytes, Err: errStr})
-			msgs = append(msgs, AgentMessage{Role: "tool", ToolCallID: tc.ID, Content: fed})
+				ResultPreview: rec.ResultPreview, ResultBytes: rec.ResultBytes, Err: rec.Err,
+				Skipped: rec.Skipped, SkipReason: rec.SkipReason})
+			msgs = append(msgs, AgentMessage{Role: "tool", ToolCallID: tc.ID, Content: res.Fed})
+			if res.FinalReason != "" {
+				forceFinal, forceReason = true, res.FinalReason
+			}
 		}
 		answer = "" // 轮次以工具调用收尾时的碎片正文不进最终答案，重置等下一轮
 	}
 
-	if strings.TrimSpace(sanitizeDSML(answer)) == "" {
+	// 最后一轮可能只有思考没有正文：用全轮累积文本兜底（注释与实现
+	// 此前不一致——allBuf 只写不读，导致可用过程内容被丢掉）。
+	finalText := answer
+	if strings.TrimSpace(sanitizeDSML(finalText)) == "" {
+		finalText = allBuf.String()
+	}
+	if strings.TrimSpace(sanitizeDSML(finalText)) == "" {
 		// 全部轮次都被 DSML 泄漏吸收（含收尾轮——物理移除工具定义后
 		// 模型仍从上下文模仿继续输出标记文本，实测 2026-11-19）：这是
 		// 模型侧能力退化而非协议问题，诚实降级并给可执行的下一步，
@@ -652,7 +937,7 @@ func (e *Engine) AgentChatStream(ctx context.Context, question string, history [
 		emit(ChatStreamEvent{Type: "done", Report: rep})
 		return rep
 	}
-	rep.Answer = sanitizeDSML(strings.TrimSpace(answer))
+	rep.Answer = sanitizeDSML(strings.TrimSpace(finalText))
 	rep.LatencyMs = time.Since(start).Milliseconds()
 	rep.Followups = followUpsFor(rep.Steps)
 	emit(ChatStreamEvent{Type: "done", Report: rep})

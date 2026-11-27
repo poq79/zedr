@@ -339,10 +339,9 @@ func marshalJSON(v any) (string, error) {
 }
 
 // agentBrief 构造给模型的初始简报（含 E1..En 证据编号，便于 findings 引用）。
-func (s *AIService) agentBrief(ctx context.Context, a *domain.Alert) string {
-	in, err := s.buildInput(ctx, a)
-	if err != nil {
-		// 退化为最小简报：宁可少给上下文也不让调查直接失败
+// in 为 nil 时退化为最小简报：宁可少给上下文也不让调查直接失败。
+func (s *AIService) agentBrief(a *domain.Alert, in *ai.TriageInput) string {
+	if in == nil {
 		return fmt.Sprintf("告警 %s：%s（%s，%d 分）", a.ID, a.Title, a.Severity, a.Score)
 	}
 	var b []byte
@@ -379,7 +378,7 @@ type agentCacheEntry struct {
 var agentCacheMu sync.Mutex
 var agentCache = map[string]agentCacheEntry{}
 
-// AgentInvestigate 运行 Agent 调查；模型不可用时回退确定性五步并如实标注。
+// AgentInvestigate 运行 Agent 调查；模型不可用时回退确定性六步并如实标注。
 func (s *AIService) AgentInvestigate(ctx context.Context, alertID string) (*ai.AgentReport, error) {
 	a, err := s.repos.Alerts.ByID(ctx, alertID)
 	if err != nil {
@@ -389,10 +388,30 @@ func (s *AIService) AgentInvestigate(ctx context.Context, alertID string) (*ai.A
 		return nil, apperr.NotFound("告警不存在")
 	}
 
-	rep := s.eng.AgentInvestigate(ctx, s.agentBrief(ctx, a),
+	in, inErr := s.buildInput(ctx, a)
+	brief := s.agentBrief(a, in)
+	rep := s.eng.AgentInvestigate(ctx, brief,
 		agentTools(s.eng.AgentToolTimeoutMs()), &agentToolExec{s: s, alert: a})
+
+	// 与 Triage 同一条冲突护栏：模型判 benign，但告警存在黑名单/高分规则
+	// 等硬证据时，拉回 malicious。Agent 路径此前只有“引用是否为空”的计数，
+	// 没有这道闸——工具调用越多，模型被工具内容说服的面越大。
+	if !rep.Degraded && inErr == nil {
+		tmp := &ai.TriageResult{Verdict: rep.Verdict, Confidence: rep.Confidence, Reasoning: rep.Findings}
+		if msg := ai.Conflict(tmp, in); msg != "" {
+			rep.Verdict = "malicious"
+			if rep.Confidence < 0.85 {
+				rep.Confidence = 0.85
+			}
+			rep.Findings = append(rep.Findings, ai.Reason{Text: "【护栏】" + msg})
+			if s.log != nil {
+				s.log.InfoContext(ctx, "ai_agent_conflict_guard", "alert_id", alertID, "reason", msg)
+			}
+		}
+	}
+
 	if rep.Degraded && len(rep.Findings) == 0 {
-		// 确定性五步兜底：报告结构与字段对齐，界面无需区分两种模式
+		// 确定性六步兜底：报告结构与字段对齐，界面无需区分两种模式
 		if inv, err := s.Investigate(ctx, alertID); err == nil {
 			rep = deterministicAgentReport(inv, rep.DegradedReason)
 		}
@@ -427,7 +446,7 @@ func (s *AIService) CachedAgentReport(alertID string) *ai.AgentReport {
 	return ent.rep
 }
 
-// deterministicAgentReport 把五步确定性调查映射成 Agent 报告结构。
+// deterministicAgentReport 把六步确定性调查映射成 Agent 报告结构。
 func deterministicAgentReport(inv *Investigation, reason string) *ai.AgentReport {
 	rep := &ai.AgentReport{
 		Engine: "heuristic", Model: "heuristic-v1",

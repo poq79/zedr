@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -93,7 +94,9 @@ func TestAgentInvestigateLoop(t *testing.T) {
 		agentFinalJSON,
 	}}
 	eng := newAgentEngine(t, fm)
-	ex := &recordingExecutor{result: `{"count":0}`}
+	// 工具结果里必须真实出现被引用的 ID：引用硬校验只认简报/工具结果里
+	// 出现过的字符串（这是本轮新增的“编造引用剔除”契约）。
+	ex := &recordingExecutor{result: `{"count":0,"alert_id":"abc123"}`}
 
 	rep := eng.AgentInvestigate(context.Background(), "告警 X：测试", agentToolsForTest(), ex)
 	if rep.Degraded {
@@ -108,8 +111,14 @@ func TestAgentInvestigateLoop(t *testing.T) {
 	if rep.ToolCalls != 1 || len(rep.Steps) != 1 {
 		t.Fatalf("步数记录不对: calls=%d steps=%d", rep.ToolCalls, len(rep.Steps))
 	}
-	if rep.Verdict != "suspicious" || !rep.Grounded || rep.Uncited != 0 {
+	if rep.Verdict != "suspicious" || !rep.Grounded || rep.Uncited != 0 || rep.InvalidCitations != 0 {
 		t.Fatalf("结论/引用不对: %+v", rep)
+	}
+	if rep.Steps[0].LatencyMs < 0 {
+		t.Fatalf("每步延迟应被记录: %+v", rep.Steps[0])
+	}
+	if rep.TokensUsed == 0 || rep.TerminationReason != "model_text" {
+		t.Fatalf("token/终止原因应被记录: tokens=%d reason=%s", rep.TokensUsed, rep.TerminationReason)
 	}
 	if len(rep.Actions) != 1 || !rep.Actions[0].RequiresApproval {
 		t.Fatal("处置建议必须被强制人工确认")
@@ -154,7 +163,9 @@ func TestAgentRejectsUnknownTool(t *testing.T) {
 func TestAgentStepLimit(t *testing.T) {
 	seq := make([]string, agentMaxSteps)
 	for i := range seq {
-		seq[i] = `TOOLCALL:c:host_recent_alerts:{}`
+		// 参数必须逐步不同：否则会先触发新增的重复指纹治理，
+		// 测到的就不是“步数硬顶”了。
+		seq[i] = fmt.Sprintf(`TOOLCALL:c%d:host_recent_alerts:{"limit":%d}`, i, i+1)
 	}
 	fm := &fakeAgentModel{responses: seq}
 	eng := newAgentEngine(t, fm)
@@ -172,6 +183,59 @@ func TestAgentStepLimit(t *testing.T) {
 	last := fm.requests[len(fm.requests)-1]
 	if last["tool_choice"] != "none" {
 		t.Fatalf("收尾调用应 tool_choice=none，实际 %v", last["tool_choice"])
+	}
+}
+
+// 重复工具调用治理：同一 (tool,args) 第 3 次跳过、第 4 次强制收尾；
+// 被跳过的调用仍要有 tool 消息（协议要求每个 tool_call_id 都有回应）。
+func TestAgentDuplicateToolCallGuard(t *testing.T) {
+	call := `TOOLCALL:c:host_recent_alerts:{"limit":5}`
+	fm := &fakeAgentModel{responses: []string{call, call, call, call, agentFinalJSON}}
+	eng := newAgentEngine(t, fm)
+	ex := &recordingExecutor{result: `{"count":0,"alert_id":"abc123"}`}
+
+	rep := eng.AgentInvestigate(context.Background(), "告警 X：测试", agentToolsForTest(), ex)
+	if len(ex.calls) != 2 {
+		t.Fatalf("第 3/4 次重复不应执行，实际执行 %d 次: %v", len(ex.calls), ex.calls)
+	}
+	if rep.TerminationReason != "duplicate_loop" {
+		t.Fatalf("终止原因应为 duplicate_loop，实际 %q", rep.TerminationReason)
+	}
+	var skipped int
+	for _, s := range rep.Steps {
+		if s.Skipped {
+			skipped++
+		}
+	}
+	if skipped != 2 {
+		t.Fatalf("应有 2 条跳过记录，实际 %d: %+v", skipped, rep.Steps)
+	}
+	// 最后一步（强制收尾）之前必须已有跳过说明回喂给模型
+	last := fm.requests[len(fm.requests)-1]
+	if last["tool_choice"] != "none" {
+		t.Fatalf("重复失控后应 tool_choice=none 收尾，实际 %v", last["tool_choice"])
+	}
+}
+
+// 引用硬校验：编造的引用被剔除并计数，不能算 grounded。
+func TestAgentRejectsFabricatedCitations(t *testing.T) {
+	fm := &fakeAgentModel{responses: []string{
+		`TOOLCALL:c1:host_recent_alerts:{"limit":5}`,
+		`{"summary":"编造引用","verdict":"suspicious","confidence":0.6,` +
+			`"findings":[{"text":"不存在的证据","citations":["E99","deadbeef"]}],"actions":[]}`,
+	}}
+	eng := newAgentEngine(t, fm)
+	ex := &recordingExecutor{result: `{"count":0,"alert_id":"abc123"}`}
+
+	rep := eng.AgentInvestigate(context.Background(), "告警 X：测试", agentToolsForTest(), ex)
+	if rep.InvalidCitations != 2 || len(rep.RejectedCitations) != 2 {
+		t.Fatalf("应剔除 2 条编造引用: %+v", rep)
+	}
+	if rep.Grounded || rep.Uncited != 1 {
+		t.Fatalf("无有效引用时不得 grounded: %+v", rep)
+	}
+	if len(rep.Findings[0].Citations) != 0 {
+		t.Fatalf("findings 中不应残留编造引用: %+v", rep.Findings[0])
 	}
 }
 
@@ -229,7 +293,7 @@ func TestAgentToolResultTruncated(t *testing.T) {
 	}
 }
 
-// 未配置模型：直接降级（服务层据此回退确定性五步）。
+// 未配置模型：直接降级（服务层据此回退确定性六步）。
 func TestAgentWithoutModelDegrades(t *testing.T) {
 	eng := NewEngine(Config{Provider: "none"}, testLogger())
 	rep := eng.AgentInvestigate(context.Background(), "brief", agentToolsForTest(), &recordingExecutor{})

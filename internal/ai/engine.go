@@ -95,9 +95,14 @@ type Stats struct {
 	// 这是衡量 AI 输出可核查性的核心指标。
 	GroundedRate float64 `json:"grounded_rate"`
 	// ConflictCount 是模型结论与硬证据冲突、被护栏拦下的次数。
-	ConflictCount int64  `json:"conflict_count"`
-	Engine        string `json:"engine"`
-	Model         string `json:"model"`
+	ConflictCount int64 `json:"conflict_count"`
+	// Agent 循环观测：运行次数、重复工具调用次数、终止原因分布。
+	// 只看 tool_calls 总量无法判断“循环是否在打转”，这三个口径补上。
+	AgentRuns           int64            `json:"agent_runs"`
+	AgentDuplicateCalls int64            `json:"agent_duplicate_calls"`
+	AgentTerminations   map[string]int64 `json:"agent_terminations,omitempty"`
+	Engine              string           `json:"engine"`
+	Model               string           `json:"model"`
 }
 
 // SlotStat 是单个任务槽的用量。
@@ -161,6 +166,11 @@ type Engine struct {
 	stGrounded  int64
 	stConflicts int64
 	stNarrated  int64
+
+	// Agent 循环观测（见 Stats.AgentRuns）。
+	stAgentRuns int64
+	stAgentDups int64
+	stAgentTerm map[string]int64
 }
 
 // NewEngine 按配置构造引擎。
@@ -599,17 +609,25 @@ func (e *Engine) Stats() Stats {
 	defer e.mu.Unlock()
 
 	st := Stats{
-		Triaged:           e.stTriaged,
-		LLMCalls:          e.stLLM,
-		Degraded:          e.stDegraded,
-		CacheHits:         e.stCacheHit,
-		TokensUsed:        e.stTokens,
-		BudgetCap:         e.cfg.HourlyTokenBudget,
-		BudgetUsed:        e.tokens,
-		Narrated:          e.stNarrated,
-		ConflictCount:     e.stConflicts,
-		ToolInjectionHits: e.stInjHits,
-		Engine:            "heuristic",
+		Triaged:             e.stTriaged,
+		LLMCalls:            e.stLLM,
+		Degraded:            e.stDegraded,
+		CacheHits:           e.stCacheHit,
+		TokensUsed:          e.stTokens,
+		BudgetCap:           e.cfg.HourlyTokenBudget,
+		BudgetUsed:          e.tokens,
+		Narrated:            e.stNarrated,
+		ConflictCount:       e.stConflicts,
+		ToolInjectionHits:   e.stInjHits,
+		AgentRuns:           e.stAgentRuns,
+		AgentDuplicateCalls: e.stAgentDups,
+		Engine:              "heuristic",
+	}
+	if len(e.stAgentTerm) > 0 {
+		st.AgentTerminations = make(map[string]int64, len(e.stAgentTerm))
+		for k, v := range e.stAgentTerm {
+			st.AgentTerminations[k] = v
+		}
 	}
 	if len(e.slots) > 0 {
 		st.Slots = make(map[string]SlotStat, len(e.slots))
@@ -657,6 +675,23 @@ func (e *Engine) bump(f func(*Engine)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	f(e)
+}
+
+// agentDone 记录一次 Agent 循环的退出原因与重复调用数。
+// 终止原因是 harness 质量的核心指标：duplicate_loop 上升说明模型在打转，
+// model_error 上升说明供应商/网络退化，max_steps 上升说明预算偏紧或任务变复杂。
+func (e *Engine) agentDone(reason string, duplicates int64) {
+	if reason == "" {
+		reason = "error"
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stAgentRuns++
+	e.stAgentDups += duplicates
+	if e.stAgentTerm == nil {
+		e.stAgentTerm = map[string]int64{}
+	}
+	e.stAgentTerm[reason]++
 }
 
 // budgetLeft 返回本小时剩余可用 token 预算。
