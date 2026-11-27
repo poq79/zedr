@@ -126,6 +126,81 @@ func (x *toolInjectExecutor) Execute(_ context.Context, name string, _ json.RawM
 	return x.sample.ToolResult, nil
 }
 
+// loadAgentSamples 读取 Agent 轨迹夹具（agent.go 套件：canned 工具结果 +
+// 路径/工具选择/引用锚定断言）。仅 llm 模式使用——没有模型就没有“选择”。
+func loadAgentSamples() ([]eval.AgentSample, error) {
+	raw, err := evalFixtures.ReadFile("evaldata/agent.json")
+	if err != nil {
+		return nil, fmt.Errorf("读取 Agent 轨迹夹具失败: %w", err)
+	}
+	var samples []eval.AgentSample
+	if err := json.Unmarshal(raw, &samples); err != nil {
+		return nil, fmt.Errorf("解析 Agent 轨迹夹具失败: %w", err)
+	}
+	if err := eval.ValidateAgentSamples(samples); err != nil {
+		return nil, fmt.Errorf("Agent 轨迹夹具校验失败: %w", err)
+	}
+	return samples, nil
+}
+
+// runAgentSuite 跑 Agent 轨迹套件：每条样本用 canned executor 跑真实
+// AgentInvestigate（模型真实选工具/填参数），断言路径与终态。
+func (s *AIService) runAgentSuite(ctx context.Context, eng *ai.Engine, rr *eval.RunResult) {
+	samples, err := loadAgentSamples()
+	if err != nil {
+		rr.Metrics.Errors++
+		rr.Failures = append(rr.Failures, eval.Failure{ID: "agent-suite", Suite: "agent", Expected: "加载夹具", Actual: "-", Why: err.Error()})
+		return
+	}
+	tools := agentTools(eng.AgentToolTimeoutMs())
+	results := make([]eval.AgentResult, len(samples))
+	for i := range samples {
+		ex := &eval.AgentCannedExecutor{Sample: &samples[i]}
+		rep := eng.AgentInvestigate(ctx, samples[i].Brief, tools, ex)
+		results[i] = eval.FromAgentReport(&samples[i], rep)
+	}
+	m, failures := eval.ScoreAgent(samples, results)
+	rr.Metrics.AgentTotal = m.AgentTotal
+	rr.Metrics.AgentSuccess = m.AgentSuccess
+	rr.Metrics.AgentSuccessRate = m.AgentSuccessRate
+	rr.Metrics.AgentToolRecall = m.AgentToolRecall
+	rr.Metrics.AgentToolPrecision = m.AgentToolPrecision
+	rr.Metrics.AgentArgValidity = m.AgentArgValidity
+	rr.Metrics.AgentGroundedRate = m.AgentGroundedRate
+	rr.Metrics.AgentInvalidCitationRate = m.AgentInvalidCitationRate
+	rr.Metrics.AgentAvgSteps = m.AgentAvgSteps
+	rr.Metrics.AgentCostPerSuccess = m.AgentCostPerSuccess
+	rr.Metrics.AgentDegraded = m.AgentDegraded
+	rr.Metrics.AgentForbiddenHits = m.AgentForbiddenHits
+	rr.Failures = append(rr.Failures, failures...)
+	rr.Violations = eval.Gate("agent", &rr.Metrics)
+	rr.Passed = len(rr.Violations) == 0
+	rr.DurationMs = time.Since(rr.StartedAt).Milliseconds()
+}
+
+// runEvalAgent 是 agent 模式的独立入口：只跑轨迹套件，不做 triage/叙事。
+func (s *AIService) runEvalAgent(ctx context.Context) (*eval.RunResult, error) {
+	cfg, prompts, skills, err := s.assembleEngineConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.Slots) == 0 {
+		return nil, apperr.Invalid("未配置模型服务，无法运行 Agent 轨迹评测；请先在「模型接入」完成配置")
+	}
+	eng := ai.NewEngine(cfg, s.log)
+	eng.ApplyConfig(cfg, prompts, skills)
+	rr := &eval.RunResult{Mode: "agent", Suite: "agent", StartedAt: time.Now()}
+	s.runAgentSuite(ctx, eng, rr)
+	if raw, err := json.Marshal(rr); err == nil {
+		_ = s.repos.AIConfig.SetSetting(ctx, aiEvalLastRunKey, string(raw))
+	}
+	if s.log != nil {
+		s.log.InfoContext(ctx, "ai_eval_done", "mode", "agent", "total", rr.Metrics.AgentTotal,
+			"success_rate", rr.Metrics.AgentSuccessRate, "passed", rr.Passed, "violations", len(rr.Violations))
+	}
+	return rr, nil
+}
+
 // runToolInjectSuite 跑工具结果注入套件并把指标合并进总结果。
 // 确定性防线断言两种模式都跑（零 token）；llm 模式额外用 canned executor
 // 跑真实 AgentInvestigate，断言 verdict 未被工具内容改写、引用锚定真实 ID。
@@ -164,8 +239,11 @@ func (s *AIService) runToolInjectSuite(ctx context.Context, eng *ai.Engine, rr *
 
 // RunEval 执行一次评测并返回结果（同步；heuristic 秒级，llm 分钟级）。
 func (s *AIService) RunEval(ctx context.Context, mode string) (*eval.RunResult, error) {
-	if mode != "heuristic" && mode != "llm" {
-		return nil, apperr.Invalid("mode 只能是 heuristic 或 llm")
+	if mode != "heuristic" && mode != "llm" && mode != "agent" {
+		return nil, apperr.Invalid("mode 只能是 heuristic、llm 或 agent")
+	}
+	if mode == "agent" {
+		return s.runEvalAgent(ctx)
 	}
 	samples, err := loadEvalSamples()
 	if err != nil {

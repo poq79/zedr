@@ -182,7 +182,8 @@ func (h *adminHandler) aiDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, r, http.StatusOK, map[string]any{"deleted": true})
 }
 
-// aiRunEval 运行一次 AI 质量评测（heuristic 结构自检 / llm 质量评测）。
+// aiRunEval 运行一次 AI 质量评测（heuristic 结构自检 / llm 质量评测 /
+// agent 轨迹评测）。
 func (h *adminHandler) aiRunEval(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mode string `json:"mode"`

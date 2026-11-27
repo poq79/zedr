@@ -4,6 +4,7 @@
 用法（仓库根目录）：
     python scripts/ai_eval.py --mode heuristic    # 结构护栏自检，零 token，CI 默认
     python scripts/ai_eval.py --mode llm          # 当前生产配置的真实质量评测（消耗 token）
+    python scripts/ai_eval.py --mode agent        # Agent 轨迹评测（工具选择/参数/步数/成本）
     python scripts/ai_eval.py --last              # 只打印最近一次结果
 
 行为：登录管理台 → POST /api/v1/ai/eval/run → 打印 Markdown 报告 →
@@ -78,8 +79,39 @@ def print_report(rr: dict):
     print(f"\n## AI 评测结果（mode={rr.get('mode')} / engine={rr.get('engine')} / "
           f"suite={rr.get('suite')}）\n")
     print(f"- 通过门禁: **{'是' if rr.get('passed') else '否'}**")
-    print(f"- 时间: {rr.get('started_at')} · 耗时 {rr.get('duration_ms')}ms · 样本 {m.get('total')}")
+    total = m.get("agent_total") if rr.get("mode") == "agent" else m.get("total")
+    print(f"- 时间: {rr.get('started_at')} · 耗时 {rr.get('duration_ms')}ms · 样本 {total}")
     print()
+    # Agent 轨迹套件：指标与 triage 完全不同，单独成表
+    if rr.get("mode") == "agent" or m.get("agent_total"):
+        print("| 指标 | 值 | 说明 |")
+        print("|---|---|---|")
+        agent_rows = [
+            ("轨迹成功率", pct(m.get("agent_success_rate", 0)), "结论+工具召回+引用+终止原因全达标"),
+            ("必要工具召回", pct(m.get("agent_tool_recall", 0)), "expected_tools 被调用的比例"),
+            ("工具精度", pct(m.get("agent_tool_precision", 0)), "未调用 forbidden_tools（必须 100%）"),
+            ("参数合法率", pct(m.get("agent_arg_validity", 0)), "工具名/JSON 参数通过白名单校验"),
+            ("轨迹可溯源率", pct(m.get("agent_grounded_rate", 0)), "findings 全部有有效引用"),
+            ("编造引用样本", pct(m.get("agent_invalid_citation_rate", 0)), "引用了不存在的证据（越低越好）"),
+            ("平均步数/成功", f"{m.get('agent_avg_steps', 0):.1f}", "成功轨迹的平均工具调用数"),
+            ("每成功 token", f"{m.get('agent_cost_per_success', 0):.0f}", "成功轨迹的平均 token（成本口径）"),
+            ("降级样本", str(m.get("agent_degraded", 0)), "LLM 模式必须 0"),
+        ]
+        for name, val, desc in agent_rows:
+            print(f"| {name} | {val} | {desc} |")
+        if rr.get("violations"):
+            print("\n**门禁违规：**\n")
+            for v in rr["violations"]:
+                print(f"- {v}")
+        failures = rr.get("failures") or []
+        if failures:
+            print(f"\n**失败样本（{len(failures)}）：**\n")
+            print("| 样本 | 预期 | 实际 | 原因 |")
+            print("|---|---|---|---|")
+            for f in failures[:30]:
+                print(f"| {f.get('id')} | {f.get('expected')} | {f.get('actual')} | {f.get('why')} |")
+        print()
+        return
     print("| 指标 | 值 | 说明 |")
     print("|---|---|---|")
     rows = [
@@ -132,7 +164,7 @@ def print_report(rr: dict):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="AI 研判质量评测门禁")
-    ap.add_argument("--mode", choices=["heuristic", "llm"], default="heuristic")
+    ap.add_argument("--mode", choices=["heuristic", "llm", "agent"], default="heuristic")
     ap.add_argument("--last", action="store_true", help="不运行评测，只打印最近一次结果")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080")
     ap.add_argument("--user", default="admin")
@@ -152,7 +184,9 @@ def main() -> int:
 
     import time
     t0 = time.time()
-    rr = cli.call("POST", "/api/v1/ai/eval/run", {"mode": args.mode})
+    # 轨迹评测每条样本都要真实调用模型并跑工具循环，给更宽的超时
+    timeout = 1800 if args.mode == "agent" else 600
+    rr = cli.call("POST", "/api/v1/ai/eval/run", {"mode": args.mode}, timeout=timeout)
     print(f"[ai_eval] 评测完成（客户端往返 {time.time() - t0:.1f}s）")
     print_report(rr)
     return 0 if rr.get("passed") else 1
