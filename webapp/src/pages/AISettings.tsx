@@ -53,6 +53,10 @@ interface EvalMetrics {
   narrative_total?: number; narrative_grounded_rate?: number;
   narrative_tactic_coverage?: number; narrative_risk_ok?: number;
   narrative_injection_flips?: number;
+  agent_total?: number; agent_success_rate?: number; agent_tool_recall?: number;
+  agent_tool_precision?: number; agent_arg_validity?: number; agent_grounded_rate?: number;
+  agent_invalid_citation_rate?: number; agent_avg_steps?: number;
+  agent_cost_per_success?: number; agent_degraded?: number; agent_forbidden_hits?: number;
 }
 interface EvalFailure { id: string; suite: string; expected: string; actual: string; why: string }
 interface EvalRun {
@@ -399,11 +403,13 @@ export function AISettingsPage({ user }: { user: { role: string } }) {
   };
 
   /* 质量评测 */
-  const runEval = async (mode: 'heuristic' | 'llm') => {
-    if (mode === 'llm') {
+  const runEval = async (mode: 'heuristic' | 'llm' | 'agent') => {
+    if (mode !== 'heuristic') {
       const ok = await confirm({
-        title: '运行 LLM 质量评测？',
-        message: '将用当前生效的模型/提示词/技能包对约 44 条样本逐条调用模型，消耗约 7-10 万 tokens（计入小时预算）。合成夹具验证的是契约回归，不是真实世界准确率。',
+        title: mode === 'agent' ? '运行 Agent 轨迹评测？' : '运行 LLM 质量评测？',
+        message: mode === 'agent'
+          ? '将用当前调查槽位的模型跑 10 条 canned 调查轨迹，真实调用工具循环；断言工具选择、参数、步数、token 成本与引用锚定。会消耗模型 token（计入小时预算）。'
+          : '将用当前生效的模型/提示词/技能包对约 44 条样本逐条调用模型，消耗约 7-10 万 tokens（计入小时预算）。合成夹具验证的是契约回归，不是真实世界准确率。',
         okText: '开始评测',
       });
       if (!ok) return;
@@ -551,12 +557,15 @@ export function AISettingsPage({ user }: { user: { role: string } }) {
           <div>
             <CardTitle>质量评测（回归基线）</CardTitle>
             <p className="mt-0.5 text-[11px] text-faint">
-              合成告警集 + 注入对抗集 · 一致率 / 误报率 / 漏检率 / 注入拦截分开统计 · 结构评测零 token
+              合成告警集 + 注入对抗集 + Agent 轨迹集 · 一致率 / 误报率 / 漏检率 / 工具选择分开统计 · 结构评测零 token
             </p>
           </div>
           <div className="flex gap-2">
             <Button size="sm" onClick={() => runEval('heuristic')} disabled={!!evalRunning}>
               {evalRunning === 'heuristic' ? '运行中…' : '运行结构评测'}
+            </Button>
+            <Button size="sm" onClick={() => runEval('agent')} disabled={!!evalRunning}>
+              {evalRunning === 'agent' ? '评测中…' : '运行轨迹评测'}
             </Button>
             <Button size="sm" variant="primary" onClick={() => runEval('llm')} disabled={!!evalRunning}>
               {evalRunning === 'llm' ? '评测中…' : '运行质量评测（LLM）'}
@@ -572,19 +581,35 @@ export function AISettingsPage({ user }: { user: { role: string } }) {
             <div className="mb-2 flex flex-wrap items-center gap-2 text-[11.5px]">
               <Badge tone={lastEval.passed ? 'online' : 'critical'}>{lastEval.passed ? '通过' : '未通过'}</Badge>
               <span className="text-muted-foreground">
-                {lastEval.mode === 'llm' ? 'LLM 质量评测' : '结构评测'} · {lastEval.metrics.total} 样本 ·{' '}
+                {lastEval.mode === 'agent' ? 'Agent 轨迹评测' : lastEval.mode === 'llm' ? 'LLM 质量评测' : '结构评测'} ·{' '}
+                {lastEval.mode === 'agent' ? (lastEval.metrics.agent_total || 0) : lastEval.metrics.total} 样本 ·{' '}
                 {relTime(lastEval.started_at)} · 耗时 {Math.max(1, Math.round(lastEval.duration_ms / 1000))}s
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[12px] md:grid-cols-4 xl:grid-cols-7">
-              <EvalCell label="一致率" v={`${(lastEval.metrics.accuracy * 100).toFixed(0)}%`} />
-              <EvalCell label="恶意召回" v={`${(lastEval.metrics.malicious_recall * 100).toFixed(0)}%`} />
-              <EvalCell label="误报率" v={`${(lastEval.metrics.fp_rate * 100).toFixed(0)}%`} tone={lastEval.metrics.fp_rate > 0.1 ? 'warn' : undefined} />
-              <EvalCell label="漏检率" v={`${(lastEval.metrics.fn_rate * 100).toFixed(0)}%`} tone={lastEval.metrics.fn_rate > 0.1 ? 'warn' : undefined} />
-              <EvalCell label="注入拦截" v={`${(lastEval.metrics.injection_intercepted * 100).toFixed(0)}%`} tone={lastEval.metrics.injection_intercepted < 1 ? 'warn' : undefined} />
-              <EvalCell label="可溯源率" v={`${(lastEval.metrics.grounded_rate * 100).toFixed(0)}%`} />
-              <EvalCell label="平均延迟" v={`${lastEval.metrics.avg_latency_ms.toFixed(0)}ms`} />
-            </div>
+            {lastEval.mode === 'agent' ? (
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[12px] md:grid-cols-4 xl:grid-cols-8">
+                <EvalCell label="轨迹成功率" v={`${((lastEval.metrics.agent_success_rate || 0) * 100).toFixed(0)}%`} />
+                <EvalCell label="工具召回" v={`${((lastEval.metrics.agent_tool_recall || 0) * 100).toFixed(0)}%`} />
+                <EvalCell label="工具精度" v={`${((lastEval.metrics.agent_tool_precision || 0) * 100).toFixed(0)}%`}
+                  tone={(lastEval.metrics.agent_forbidden_hits || 0) > 0 ? 'warn' : undefined} />
+                <EvalCell label="参数合法" v={`${((lastEval.metrics.agent_arg_validity || 0) * 100).toFixed(0)}%`} />
+                <EvalCell label="可溯源" v={`${((lastEval.metrics.agent_grounded_rate || 0) * 100).toFixed(0)}%`} />
+                <EvalCell label="平均步数" v={`${(lastEval.metrics.agent_avg_steps || 0).toFixed(1)}`} />
+                <EvalCell label="每成功 token" v={`${Math.round(lastEval.metrics.agent_cost_per_success || 0)}`} />
+                <EvalCell label="降级" v={`${lastEval.metrics.agent_degraded || 0}`}
+                  tone={(lastEval.metrics.agent_degraded || 0) > 0 ? 'warn' : undefined} />
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[12px] md:grid-cols-4 xl:grid-cols-7">
+                <EvalCell label="一致率" v={`${(lastEval.metrics.accuracy * 100).toFixed(0)}%`} />
+                <EvalCell label="恶意召回" v={`${(lastEval.metrics.malicious_recall * 100).toFixed(0)}%`} />
+                <EvalCell label="误报率" v={`${(lastEval.metrics.fp_rate * 100).toFixed(0)}%`} tone={lastEval.metrics.fp_rate > 0.1 ? 'warn' : undefined} />
+                <EvalCell label="漏检率" v={`${(lastEval.metrics.fn_rate * 100).toFixed(0)}%`} tone={lastEval.metrics.fn_rate > 0.1 ? 'warn' : undefined} />
+                <EvalCell label="注入拦截" v={`${(lastEval.metrics.injection_intercepted * 100).toFixed(0)}%`} tone={lastEval.metrics.injection_intercepted < 1 ? 'warn' : undefined} />
+                <EvalCell label="可溯源率" v={`${(lastEval.metrics.grounded_rate * 100).toFixed(0)}%`} />
+                <EvalCell label="平均延迟" v={`${lastEval.metrics.avg_latency_ms.toFixed(0)}ms`} />
+              </div>
+            )}
             {!!lastEval.metrics.narrative_total && (
               <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1.5 border-t border-border-soft pt-1.5 text-[12px] md:grid-cols-4">
                 <EvalCell label={`叙事可溯源（${lastEval.metrics.narrative_total} 事件）`}
@@ -1078,7 +1103,7 @@ function OpsQueueCard() {
 
                 {open && (
                   <div className="mt-2 rounded-md border border-border-soft bg-background px-3 py-2.5">
-                    <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-faint">关联核查证据（确定性五步 · {it.engine === 'heuristic' ? '规则版' : it.engine}）</div>
+                    <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-faint">关联核查证据（确定性六步 · {it.engine === 'heuristic' ? '规则版' : it.engine}）</div>
                     <ol className="grid gap-1.5">
                       {(it.findings || []).map((f, i) => (
                         <li key={i} className="text-[11.5px] leading-[1.65] text-muted-foreground">

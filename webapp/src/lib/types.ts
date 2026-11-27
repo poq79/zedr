@@ -181,7 +181,7 @@ export interface HuntResult {
   elapsed: string;
 }
 
-/** Agentic 自动调查（POST /api/v1/alerts/{id}/investigate）：五步确定性编排 */
+/** Agentic 自动调查（POST /api/v1/alerts/{id}/investigate）：六步确定性编排 */
 export interface InvestigationStep { name: string; finding: string; citations?: string[] }
 export interface RecommendedAction { action: string; target: string; available: boolean; reason?: string }
 export interface Investigation {

@@ -15,11 +15,12 @@ import { useToast } from './ui/overlays';
 interface ToolStep {
   step: number; tool: string; args?: string; result_preview?: string;
   result_bytes?: number; err?: string; running?: boolean;
+  skipped?: boolean; skip_reason?: string;
 }
 interface ChatReply {
   answer: string; steps?: ToolStep[]; tool_calls?: number; steps_limit_reached?: boolean;
-  model?: string; engine?: string; latency_ms?: number;
-  degraded?: boolean; degraded_reason?: string; followups?: string[];
+  model?: string; engine?: string; latency_ms?: number; tokens_used?: number;
+  termination_reason?: string; degraded?: boolean; degraded_reason?: string; followups?: string[];
 }
 interface Msg {
   role: 'user' | 'assistant';
@@ -380,7 +381,9 @@ export function AiAssistant() {
                 steps[i] = { ...steps[i], running: false,
                   result_preview: typeof ev.result_preview === 'string' ? ev.result_preview : undefined,
                   result_bytes: typeof ev.result_bytes === 'number' ? ev.result_bytes : undefined,
-                  err: typeof ev.err === 'string' ? ev.err : undefined };
+                  err: typeof ev.err === 'string' ? ev.err : undefined,
+                  skipped: ev.skipped === true,
+                  skip_reason: typeof ev.skip_reason === 'string' ? ev.skip_reason : undefined };
                 break;
               }
             }
@@ -507,10 +510,12 @@ export function AiAssistant() {
                               <summary className="cursor-pointer select-none font-mono">
                                 <span className="text-ghost">{String(s.step).padStart(2, '0')}</span> {s.tool}
                                 {s.running && <span className="ml-1 animate-pulse text-primary">运行中…</span>}
+                                {s.skipped && <span className="ml-1 text-warn" title={s.skip_reason}>跳过</span>}
                                 {s.err && <span className="ml-1 text-destructive">失败</span>}
-                                {!s.running && !s.err && s.result_bytes !== undefined && <span className="ml-1 text-ghost">{s.result_bytes}B</span>}
+                                {!s.running && !s.err && !s.skipped && s.result_bytes !== undefined && <span className="ml-1 text-ghost">{s.result_bytes}B</span>}
                               </summary>
                               {s.args && <div className="mt-0.5 break-all font-mono text-[10px] text-ghost" title={s.args}>args: {s.args.slice(0, 200)}</div>}
+                              {s.skipped && s.skip_reason && <div className="text-warn">{s.skip_reason}</div>}
                               {s.err && <div className="text-destructive">{s.err}</div>}
                               {s.result_preview && <div className="mt-0.5 max-h-24 overflow-y-auto whitespace-pre-wrap font-mono text-[10.5px] text-muted-foreground">{s.result_preview}</div>}
                             </details>
@@ -522,6 +527,7 @@ export function AiAssistant() {
                       <>
                         <div className="flex items-center gap-3 text-[10.5px] text-ghost">
                           <span>{m.reply.engine === 'llm' ? m.reply.model : '确定性/降级'}</span>
+                          {!!m.reply.tokens_used && <span>{m.reply.tokens_used} tokens</span>}
                           <span>{m.reply.latency_ms || 0}ms</span>
                           {m.content && (
                             <button onClick={async () => { await copyText(m.content); toast('回答已复制'); }}

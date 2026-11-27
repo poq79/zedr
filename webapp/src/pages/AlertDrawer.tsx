@@ -493,6 +493,7 @@ function InvestigatePanel({ alertId }: { alertId: string }) {
 interface AgentStepRec {
   step: number; tool: string; args?: string; result_preview?: string;
   result_bytes?: number; err?: string; latency_ms?: number;
+  skipped?: boolean; skip_reason?: string;
 }
 interface AgentReportResp {
   summary: string; verdict: string; confidence: number;
@@ -500,7 +501,9 @@ interface AgentReportResp {
   actions: { type: string; target?: string; detail?: string; requires_approval?: boolean }[];
   steps: AgentStepRec[]; tool_calls: number; steps_limit_reached: boolean;
   grounded: boolean; uncited: number; model?: string; engine: string;
-  latency_ms: number; degraded: boolean; degraded_reason?: string;
+  latency_ms: number; tokens_used?: number; termination_reason?: string;
+  invalid_citations?: number; rejected_citations?: string[];
+  degraded: boolean; degraded_reason?: string;
 }
 
 function AgentPanel({ alertId }: { alertId: string }) {
@@ -554,9 +557,17 @@ function AgentPanel({ alertId }: { alertId: string }) {
             )}
             {rep.model && <Badge tone="info">{rep.model}</Badge>}
             <Badge tone={rep.grounded ? 'resolved' : 'medium'}>{rep.grounded ? '结论全部可溯源' : `${rep.uncited} 条结论无引用`}</Badge>
+            {!!rep.invalid_citations && (
+              <Badge tone="medium" title={`模型编造、已被引擎剔除：${(rep.rejected_citations || []).join('、')}`}>
+                剔除 {rep.invalid_citations} 条编造引用
+              </Badge>
+            )}
             {rep.steps_limit_reached && <Badge tone="medium" title="达到步数上限，模型用已有结果收尾">步数触顶</Badge>}
+            {rep.termination_reason === 'duplicate_loop' && <Badge tone="medium" title="相同工具与参数重复调用，已强制收尾">重复调用收尾</Badge>}
             {rep.degraded && <Badge tone="medium" title={rep.degraded_reason}>降级</Badge>}
-            <span className="text-xs text-faint">{rep.tool_calls} 次工具调用 · {rep.latency_ms}ms</span>
+            <span className="text-xs text-faint">
+              {rep.tool_calls} 次工具调用 · {rep.tokens_used ? `${rep.tokens_used} tokens · ` : ''}{rep.latency_ms}ms
+            </span>
             <div className="flex-1" />
             <Button size="sm" variant="ghost" onClick={() => dispatchAIContext(
               '基于告警的深度调查报告继续分析：' + rep.summary +
@@ -594,7 +605,9 @@ function AgentPanel({ alertId }: { alertId: string }) {
                   <b className="font-mono text-[12px]">{s.tool}</b>
                   {s.args && <span className="max-w-[280px] truncate font-mono text-[11px] text-faint" title={s.args}>{s.args}</span>}
                   <span className="flex-1" />
-                  {s.result_bytes !== undefined && <span className="font-mono text-[10.5px] text-ghost">{s.result_bytes}B</span>}
+                  {s.skipped && <Badge tone="medium" title={s.skip_reason}>跳过</Badge>}
+                  {!s.skipped && s.result_bytes !== undefined && <span className="font-mono text-[10.5px] text-ghost">{s.result_bytes}B</span>}
+                  {s.latency_ms !== undefined && s.latency_ms > 0 && <span className="font-mono text-[10.5px] text-ghost">{s.latency_ms}ms</span>}
                   {s.err && <Badge tone="medium" title={s.err}>错误</Badge>}
                 </div>
                 {s.result_preview && <div className="mt-1 max-h-16 overflow-hidden text-[11.5px] leading-[1.6] text-muted-foreground">{s.result_preview}</div>}
