@@ -678,7 +678,17 @@ func TestFleetHistoryAfterDone(t *testing.T) {
 	if final.State != "done" {
 		t.Fatalf("应 done，实际 %s", final.State)
 	}
-	items := h.svc.History()
+	// 历史摘要是 done 状态之后异步落库的：全包并行跑时直接读会偶发读空。
+	// 等它出现（最多 2s），而不是把调度延迟当成产品缺陷。
+	var items []HistoryItem
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		items = h.svc.History()
+		if len(items) == 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if len(items) != 1 {
 		t.Fatalf("历史应有 1 条，实际 %d", len(items))
 	}
