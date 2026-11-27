@@ -321,8 +321,9 @@ func New() (*App, error) {
 					defer func() { <-sem }()
 					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 					defer cancel()
-					// AutoOps = 确定性调查 + 值班队列入队（方向 C）；
-					// 刻意不用 LLM 自动调查：critical 爆发时每条都跑 agent 循环会烧穿预算。
+					// AutoOps = 调查 + 值班队列入队（方向 C）。是否走 LLM 由
+					// zero-click 三道预算闸决定（HG_AI_ZEROCLICK）；闸不过回落
+					// 确定性六步，爆发时不会每条都烧 agent 预算。
 					svc.AI.AutoOps(ctx, id)
 					if cfg.AIAutoTriage {
 						// 自动预研判独立 goroutine + 独立超时：不挤占调查的 30s 预算

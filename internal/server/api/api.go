@@ -28,7 +28,7 @@ type Deps struct {
 	Services     *service.Services
 	Tokens       *auth.Manager
 	Log          *slog.Logger
-	WebFS        fs.FS       // 管理台静态资源（go:embed）
+	WebFS        fs.FS // 管理台静态资源（go:embed）
 	AllowOrigins []string
 	RateRPS      float64
 	RateBurst    float64
@@ -298,7 +298,7 @@ func Router(d Deps) http.Handler {
 	mux.Handle("POST /api/v1/alerts/{id}/investigate", viewer(adminH.investigateAlert))
 	// 关联核查缓存读取（不重算）：值班队列已跑过的调查直接展示，避免空态起步
 	mux.Handle("GET /api/v1/alerts/{id}/investigation", viewer(adminH.getCachedInvestigation))
-	// Agentic 调查 v2：模型调用只读工具自主调查（未配置模型自动回退确定性五步）
+	// Agentic 调查 v2：模型调用只读工具自主调查（未配置模型自动回退确定性六步）
 	mux.Handle("POST /api/v1/alerts/{id}/investigate/agent", viewer(adminH.agentInvestigate))
 	mux.Handle("GET /api/v1/alerts/{id}/agent-investigation", viewer(adminH.getAgentInvestigation))
 	// 实时查询（只读调查面）：ping 是探活所以 viewer 可用；

@@ -13,13 +13,13 @@ import (
 // 依据（2026-11-06 联网调研，来源见 overview.md）：Prophet 的信任三步
 // ——先记录 AI 结论与分析师处置的对错矩阵，观察模式先行，准确率达标
 // 才谈自治。此前研判/调查只在日志里留结论，"AI 到底准不准"没有数据
-// 可回答。本文件把三路判定（AI 研判 / 确定性五步 / Agentic 调查）落到
+// 可回答。本文件把三路判定（AI 研判 / 确定性六步 / Agentic 调查）落到
 // 台账，并与分析师处置结论（值班队列结案理由 + 告警误报标记）对账。
 
 // 判定来源常量（台账 source 列）。
 const (
 	triageSourceAI        = "ai"        // 模型研判 / Agentic 调查
-	triageSourceHeuristic = "heuristic" // 确定性五步
+	triageSourceHeuristic = "heuristic" // 确定性六步
 )
 
 // recordTriage 写一条判定台账；失败只记日志绝不阻断主链路——

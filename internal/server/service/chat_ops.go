@@ -209,7 +209,7 @@ var opsQueueMu sync.Mutex
 // AutoOps 是 critical 告警的自动值班路径。
 // 2026-11-10 升级（zero-click，用户裁决）：critical+malicious 且预算闸
 // 全开时走 Agentic 调查（带 host_live 实时取证），任何一道闸不过/模型
-// 降级回落确定性五步——原注释"刻意不用 LLM"的预算顾虑由三道闸承接
+// 降级回落确定性六步——原注释"刻意不用 LLM"的预算顾虑由三道闸承接
 // （指纹去重/每主机每小时上限/引擎 token 预算），见 zeroclick.go。
 func (s *AIService) AutoOps(ctx context.Context, alertID string) {
 	a, err := s.repos.Alerts.ByID(ctx, alertID)

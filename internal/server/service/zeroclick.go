@@ -4,11 +4,11 @@ package service
 // 的 zero-click investigation——critical 告警自动获得完整调查，分析员
 // 醒来时证据链已就位）。
 //
-// 与旧 AutoOps 的关系：AutoOps 原口径是"确定性五步 + 入队"，注释明确
+// 与旧 AutoOps 的关系：AutoOps 原口径是"确定性六步 + 入队"，注释明确
 // 写着"刻意不用 LLM 自动调查：爆发时会烧穿预算"。本文件把这条裁决
 // 升级为**带预算闸的 LLM 自动调查**：三道闸（指纹 30 分钟去重 / 每主机
 // 每小时上限 / 引擎 token 预算）全过才跑 Agentic 循环（自带 host_live
-// 实时取证与工具结果注入防线），任何一道不过回落确定性五步——原路径
+// 实时取证与工具结果注入防线），任何一道不过回落确定性六步——原路径
 // 一行未删，降级语义与"模型不可用"完全一致。
 //
 // 预算闸状态是进程内存态：server 重启后去重/计数归零。可接受——
@@ -99,7 +99,7 @@ func (s *AIService) zeroClickAgent(ctx context.Context, a *domain.Alert) (*OpsIt
 	}
 	rep, err := s.AgentInvestigate(ctx, a.ID)
 	if err != nil || rep == nil {
-		return nil, false // 模型失败/预算耗尽：诚实回落确定性五步
+		return nil, false // 模型失败/预算耗尽：诚实回落确定性六步
 	}
 	if rep.Degraded {
 		return nil, false

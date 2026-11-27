@@ -113,7 +113,7 @@ type Config struct {
 	AIAgentToolTimeout time.Duration
 	// Zero-click：critical+malicious 告警自动触发 Agentic 调查（带实时
 	// 取证），三道闸（指纹 30 分钟去重 / 每主机每小时上限 / token 预算）
-	// 全过才跑，任何一道不过回落确定性五步。默认开（2026-11-10 裁决）。
+	// 全过才跑，任何一道不过回落确定性六步。默认开（2026-11-10 裁决）。
 	AIAutoTriage          bool
 	AIZeroClick           bool
 	AIZeroClickMaxPerHost int
@@ -162,9 +162,9 @@ type Config struct {
 	// 每日值班简报定时推送（S10）：本地时区 BriefingHour 点把确定性统计
 	// 简报经已启用的 IM 渠道（飞书/钉钉/Slack/邮件）推出。默认关——
 	// 主动给手机推消息必须显式打开；webhook/syslog 无文本端点自动跳过。
-	BriefingPush bool
-	BriefingHour int
-	RetentionDays         int
+	BriefingPush  bool
+	BriefingHour  int
+	RetentionDays int
 	// RetentionMaxMB 是库体积水位（0=不启用）：超水位时已处置告警的
 	// 保留窗半衰收缩（见 app.go janitor 循环），防磁盘异常场景无限增长。
 	RetentionMaxMB  int

@@ -15,7 +15,7 @@ import (
 var errAgentNotCached = errors.New("该告警暂无 Agent 调查报告，请先 POST 触发")
 
 // agentInvestigate 对一条告警运行 Agentic 调查（模型自主调用只读工具）。
-// 未配置模型时自动回退确定性五步（报告结构一致，degraded 标注原因）。
+// 未配置模型时自动回退确定性六步（报告结构一致，degraded 标注原因）。
 func (h *adminHandler) agentInvestigate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rep, err := h.deps.Services.AI.AgentInvestigate(r.Context(), id)
