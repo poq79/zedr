@@ -267,6 +267,14 @@ func New() (*App, error) {
 	}
 	notifyWatch := notify.NewWatchdog(named, cfg.NotifyFailWindows)
 
+	// AI 值班建议入队即推送（#1，默认关）：把"新建议进队列"这一跳接到
+	// IM 文本通道——建议在队列里等人来看是触达断点。限速与渲染见
+	// ops_push.go；旁路纪律同告警通知（失败吞在回调内不反压主链路）。
+	if cfg.OpsPush {
+		pusher := &opsPusher{channels: channels, console: cfg.ConsoleURL}
+		svc.AI.SetOpsNotify(pusher.pushOpsSuggestion)
+	}
+
 	if len(channels) > 0 {
 		if _, ch := svc.Bus.Subscribe(); ch != nil {
 			go func() {

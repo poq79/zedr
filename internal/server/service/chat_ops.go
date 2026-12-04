@@ -334,23 +334,53 @@ func (s *AIService) ReevaluateOps(ctx context.Context, id string) (*OpsItem, err
 }
 
 // enqueueOps 写队列：同告警去重、上限 50（丢最老）。
+// 真正插入新条目时在锁外触发推送回调（装配期注入，见 SetOpsNotify）——
+// 回调做网络发送，绝不能持 opsQueueMu 执行。
 func (s *AIService) enqueueOps(ctx context.Context, item *OpsItem) error {
+	inserted, err := s.enqueueOpsLocked(ctx, item)
+	if err != nil || !inserted {
+		return err
+	}
+	s.notifyOps(item)
+	return nil
+}
+
+// enqueueOpsLocked 持锁执行队列写入，返回是否真正插入（去重命中=false）。
+func (s *AIService) enqueueOpsLocked(ctx context.Context, item *OpsItem) (bool, error) {
 	opsQueueMu.Lock()
 	defer opsQueueMu.Unlock()
 	list, err := s.loadOpsQueue(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, it := range list {
 		if it.AlertID == item.AlertID && it.Status == "pending" {
-			return nil // 已有待审建议，不重复入队
+			return false, nil // 已有待审建议，不重复入队
 		}
 	}
 	list = append([]OpsItem{*item}, list...)
 	if len(list) > 50 {
 		list = list[:50]
 	}
-	return s.saveOpsQueue(ctx, list)
+	if err := s.saveOpsQueue(ctx, list); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SetOpsNotify 注入建议入队回调（app 装配期调用一次；推送是旁路，
+// 失败不进主链路——回调自身负责吞错与限速）。
+func (s *AIService) SetOpsNotify(fn func(*OpsItem)) {
+	s.opsNotify = fn
+}
+
+func (s *AIService) notifyOps(item *OpsItem) {
+	if s.opsNotify == nil {
+		return
+	}
+	// 防御：回调 panic 不得击穿调查 goroutine（旁路纪律）
+	defer func() { _ = recover() }()
+	s.opsNotify(item)
 }
 
 func (s *AIService) loadOpsQueue(ctx context.Context) ([]OpsItem, error) {

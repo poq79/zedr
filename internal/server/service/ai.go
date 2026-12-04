@@ -36,6 +36,10 @@ type AIService struct {
 
 	// zc 是 zero-click 自动调查的开关与预算闸状态（zeroclick.go）。
 	zc zeroclickState
+
+	// opsNotify 是建议入队推送回调（app 装配期经 SetOpsNotify 注入；
+	// 建议只在队列里等人来看=触达断点，回调把"新建议"推给 IM 渠道）。
+	opsNotify func(*OpsItem)
 }
 
 // SetLiveQuery 注入实时查询服务（app 装配期调用一次；nil = 未接线）。

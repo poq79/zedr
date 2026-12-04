@@ -164,6 +164,10 @@ type Config struct {
 	// 主动给手机推消息必须显式打开；webhook/syslog 无文本端点自动跳过。
 	BriefingPush  bool
 	BriefingHour  int
+	// OpsPush 是 AI 值班建议入队即推送开关（#1，默认关）：新建议进队列时
+	// 经同一组 IM 文本通道推"结论+建议动作+深链"。入队本身已过
+	// zero-click 三道闸与爆发聚合，另有每小时 20 条限速窗（ops_push.go）。
+	OpsPush       bool
 	RetentionDays int
 	// RetentionMaxMB 是库体积水位（0=不启用）：超水位时已处置告警的
 	// 保留窗半衰收缩（见 app.go janitor 循环），防磁盘异常场景无限增长。
@@ -283,6 +287,8 @@ func LoadConfig() (*Config, error) {
 	// 简报推送默认关（用户口径：小批量/本机测试零繁琐，主动推送类一律显式打开）
 	c.BriefingPush = l.Bool("HG_SERVER_BRIEFING_PUSH", false)
 	c.BriefingHour = l.Int("HG_SERVER_BRIEFING_HOUR", 8)
+	// AI 值班建议推送（#1，默认关：主动推手机的消息一律显式打开）
+	c.OpsPush = l.Bool("HG_SERVER_OPS_PUSH", false)
 	// 默认 180 天（2026-11-18 用户裁决：网安法 6 个月口径，SCALE.md 的
 	// "30 天 vs 6 个月"矛盾就此收口）。只清已处置（resolved/false_positive），
 	// open 不受保留窗约束——未处置的证据先于人手到达的清理周期

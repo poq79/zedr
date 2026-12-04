@@ -28,7 +28,7 @@ app→service 透传，三处缺一 env 就静默失效——两次真实事故�
 | 通知渠道 | `WEBHOOK_URL/SECRET/TIMEOUT/MIN_SEVERITY` `SYSLOG_ADDR` `FEISHU/DINGTALK/SLACK/SMTP_*` `CONSOLE_URL` | MIN_SEVERITY 是统一门槛（默认 high）；IM 渠道另有 dedup/限速内置 |
 | 响应处置闸（默认全关） | `KILL_ENABLED` `QUARANTINE_ENABLED` `DRILL_ENABLED` `UPGRADE_ENABLED` `ISOLATION_ENABLED` | 全部需与探针侧 `HG_AGENT_*_ENABLED` 成对开启（双层开关）；ISOLATION 仅 admin 可发起 |
 | 自升级/部署 | `UPGRADE_FILE/VERSION/WAVE_SIZE/WAVE_TIMEOUT/WAVE_SOAK/BATCH_PERSIST` `DEPLOY_PACKAGE/VERSION` | 首波固定 1 台 canary；soak 默认 0=关；批次持久化默认开（重启恢复为暂停态）；可疑版本隔离后同版本重发需 force |
-| 失联与简报 | `SENSOR_OFFLINE_ALERTS/SEVERITY` `BRIEFING_PUSH/HOUR` | 简报推送默认关（主动推手机的消息一律显式打开） |
+| 失联与简报 | `SENSOR_OFFLINE_ALERTS/SEVERITY` `BRIEFING_PUSH/HOUR` `OPS_PUSH` | 简报推送/建议推送默认关（主动推手机的消息一律显式打开）；建议推送=入队即推"结论+动作+深链" |
 | 隔离/文件防线 | `LIVEQUERY_ENABLED/FILEREAD/COLLECT` | 只读默认开、文件预览默认关、取证打包默认关（三档暴露面） |
 | MCP 对外 | `MCP_ENABLED` `MCP_TOKEN` | 独立 Bearer Token，默认关 |
 | AI 引擎 | `AI_PROVIDER/BASE_URL/API_KEY/MODEL/TIMEOUT/HOURLY_TOKEN_BUDGET` `AI_AGENT_MAX_STEPS/TOOL_TIMEOUT` `AI_ZEROCLICK(+MAX_PER_HOST)` | 引擎细节（槽位/提示词/拨测）在管理台「AI 平台」配置中心，env 只是引导值 |
