@@ -34,6 +34,19 @@ type BriefRule struct {
 	Count  int    `json:"count"`
 }
 
+// BriefOps 是简报里的待审建议摘要（AI 主动面 #3：简报带"今日建议"，
+// 让总览页/推送正文直接告诉值班"有哪些建议在等你"，而不只是一个计数）。
+type BriefOps struct {
+	ID         string   `json:"id"`
+	AlertID    string   `json:"alert_id"`
+	Title      string   `json:"title"`
+	Hostname   string   `json:"hostname"`
+	Severity   string   `json:"severity"`
+	Verdict    string   `json:"verdict,omitempty"`
+	Confidence float64  `json:"confidence"`
+	Actions    []string `json:"actions,omitempty"` // 建议动作摘要（type target）
+}
+
 // DailyBriefing 是今日值班简报。
 type DailyBriefing struct {
 	WindowHours  int          `json:"window_hours"`
@@ -43,6 +56,7 @@ type DailyBriefing struct {
 	EventsOpen   int          `json:"events_open"` // 窗口内新开的事件（incident）
 	ChainHits    int          `json:"chain_hits"`  // 攻击链规则（CHAIN-*）新命中
 	OpsPending   int          `json:"ops_pending"` // 值班队列待审
+	OpsTop       []BriefOps   `json:"ops_top,omitempty"` // 待审建议 Top3（按严重度/评分）
 	HostsOffline int          `json:"hosts_offline"`
 	TopRules     []BriefRule  `json:"top_rules"`
 	RecentCrit   []BriefAlert `json:"recent_critical"`
@@ -107,12 +121,42 @@ func (s *AIService) DailyBriefing(ctx context.Context, hours int, wantNarrative 
 		}
 	}
 
-	// 值班队列待审
+	// 值班队列待审 + Top3 建议摘要（主动面 #3：简报直接带"在等你的建议"）
 	if q, err := s.ListOpsQueue(ctx); err == nil {
+		pending := make([]OpsItem, 0, len(q))
 		for _, it := range q {
 			if it.Status == "pending" {
-				b.OpsPending++
+				pending = append(pending, it)
 			}
+		}
+		b.OpsPending = len(pending)
+		// 排序：严重度（critical>high>medium>low）优先，同档按评分降序
+		rank := map[string]int{"critical": 3, "high": 2, "medium": 1, "low": 0}
+		sort.SliceStable(pending, func(i, j int) bool {
+			if rank[pending[i].Severity] != rank[pending[j].Severity] {
+				return rank[pending[i].Severity] > rank[pending[j].Severity]
+			}
+			return pending[i].Score > pending[j].Score
+		})
+		for i, it := range pending {
+			if i >= 3 {
+				break
+			}
+			bo := BriefOps{
+				ID: it.ID, AlertID: it.AlertID, Title: it.Title, Hostname: it.Hostname,
+				Severity: it.Severity, Verdict: it.Verdict, Confidence: it.Confidence,
+			}
+			for j, a := range it.Actions {
+				if j >= 3 {
+					break
+				}
+				s := a.Type
+				if a.Target != "" {
+					s += " " + a.Target
+				}
+				bo.Actions = append(bo.Actions, s)
+			}
+			b.OpsTop = append(b.OpsTop, bo)
 		}
 	}
 
@@ -166,6 +210,17 @@ func (b *DailyBriefing) Text() string {
 	}
 	for _, a := range b.RecentCrit {
 		sb.WriteString(fmt.Sprintf("\n• [%d] %s @ %s", a.Score, a.Title, a.Hostname))
+	}
+	// 待审建议摘要（主动面 #3）：简报不只报数，直接点名"在等你处理的建议"。
+	if len(b.OpsTop) > 0 {
+		sb.WriteString("\n待审建议：")
+		for _, o := range b.OpsTop {
+			line := fmt.Sprintf("\n• [%s] %s @ %s", o.Severity, o.Title, o.Hostname)
+			if len(o.Actions) > 0 {
+				line += " — 建议：" + strings.Join(o.Actions, " / ")
+			}
+			sb.WriteString(line)
+		}
 	}
 	if b.AlertsNew == 0 && b.OpsPending == 0 && b.HostsOffline == 0 {
 		sb.WriteString("\n窗口内无新增告警、无待审、无失联——今天可以晚一点再看。")

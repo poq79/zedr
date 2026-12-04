@@ -42,3 +42,23 @@ func TestDailyBriefingTextEmpty(t *testing.T) {
 		t.Fatalf("空窗口应出现诚实话术\n%s", text)
 	}
 }
+
+// 待审建议摘要（主动面 #3）：简报正文必须点名"在等你处理的建议"，
+// 不只报数字——这是"建议送不到人面前"断点的另一半修补。
+func TestDailyBriefingTextOpsTop(t *testing.T) {
+	b := &DailyBriefing{
+		WindowHours: 24,
+		OpsPending:  2,
+		OpsTop: []BriefOps{
+			{ID: "o1", Title: "可疑横向移动", Hostname: "host-a", Severity: "critical",
+				Verdict: "malicious", Confidence: 0.92, Actions: []string{"isolate_host 10.1.2.3", "terminate 4242"}},
+			{ID: "o2", Title: "计划任务持久化", Hostname: "host-b", Severity: "high"},
+		},
+	}
+	text := b.Text()
+	for _, want := range []string{"待审建议", "可疑横向移动 @ host-a", "isolate_host 10.1.2.3 / terminate 4242", "计划任务持久化 @ host-b"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("简报缺建议段内容 %q\n%s", want, text)
+		}
+	}
+}
