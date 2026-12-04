@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Bot, CheckCircle2, ChevronDown, History, KeyRound, Pencil, Plus, Save, XCircle, FlaskConical } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { api } from '../lib/api';
@@ -908,6 +908,19 @@ function OpsQueueCard() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<string | null>(null);
   const [allowTips, setAllowTips] = useState<Record<string, { type: string; value: string }>>({});
+  // 深链 ?ops=<id>（建议推送/简报"处置"链接直达）：滚到队列卡 + 展开
+  // 目标条目。推送只发 pending，但条目可能已被人处理——切"全部"保证可见；
+  // 高亮条目不强制改筛选（默认 pending 下同一条也在）。
+  const [sp] = useSearchParams();
+  const openOps = sp.get('ops') || '';
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!openOps) return;
+    setTab('all');
+    setExpanded(openOps);
+    const t = setTimeout(() => cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 250);
+    return () => clearTimeout(t);
+  }, [openOps]);
 
   const load = useCallback(async () => {
     try { setItems(await api.get<OpsItem[]>('/api/v1/ai/ops/queue')); } catch { setItems([]); }
@@ -993,6 +1006,7 @@ function OpsQueueCard() {
   const selPending = Array.from(selected).filter((id) => pending.some((x) => x.id === id));
 
   return (
+    <div ref={cardRef}>
     <Card className="mb-4 px-2 pb-3 pt-3.5">
       <div className="mb-2 flex items-center justify-between px-2">
         <div>
@@ -1059,7 +1073,7 @@ function OpsQueueCard() {
             const isPending = it.status === 'pending';
             const burst = it.occurrences ? it.occurrences + 1 : 1;
             return (
-              <div key={it.id} className="rounded-md border border-border-soft bg-card px-3 py-2">
+              <div key={it.id} className={`rounded-md border bg-card px-3 py-2 ${openOps === it.id ? 'border-primary/50 ring-1 ring-primary/30' : 'border-border-soft'}`}>
                 <div className="flex flex-wrap items-center gap-2 text-[12px]">
                   {isPending && (
                     <input type="checkbox" className="row-sel accent-[var(--primary)]" aria-label={`选择 ${it.title}`}
@@ -1154,6 +1168,7 @@ function OpsQueueCard() {
         </div>
       )}
     </Card>
+    </div>
   );
 }
 

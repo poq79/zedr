@@ -157,6 +157,8 @@ interface Briefing {
   chain_hits: number; ops_pending: number; hosts_offline: number;
   top_rules?: { rule_id: string; count: number }[];
   recent_critical?: { id: string; title: string; hostname: string; score: number; occurred_at: string }[];
+  /** 待审建议 Top3（AI 主动面 #3：简报直接带"在等你处理的建议"） */
+  ops_top?: { id: string; alert_id: string; title: string; hostname: string; severity: string; verdict?: string; confidence: number; actions?: string[] }[];
   narrative?: string; narrative_state?: string;
 }
 
@@ -212,6 +214,24 @@ function BriefingCard() {
               </div>
             ))}
           </div>
+          {!!b.ops_top?.length && (
+            <div className="mt-2.5">
+              <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-faint">待审建议 · 在等你处理</div>
+              <div className="grid gap-1">
+                {b.ops_top.map((o) => (
+                  <div key={o.id} className="flex items-center gap-2 text-[11.5px]">
+                    <Badge tone={o.severity === 'critical' ? 'critical' : 'medium'} className="shrink-0">{o.severity === 'critical' ? '严重' : o.severity}</Badge>
+                    <b className="min-w-0 flex-1 truncate" title={o.title}>{o.title}</b>
+                    <span className="shrink-0 text-faint">{o.hostname}</span>
+                    {!!o.actions?.length && (
+                      <span className="hidden max-w-[220px] shrink-0 truncate font-mono text-[10.5px] text-warn sm:block" title={o.actions.join(' / ')}>建议：{o.actions[0]}{o.actions.length > 1 ? ` +${o.actions.length - 1}` : ''}</span>
+                    )}
+                    <a href={`#/ai?ops=${encodeURIComponent(o.id)}`} className="shrink-0 text-[11px] text-primary hover:underline">处置 ›</a>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {!!b.recent_critical?.length && (
             <div className="mt-2.5">
               <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-faint">最近的 critical</div>
